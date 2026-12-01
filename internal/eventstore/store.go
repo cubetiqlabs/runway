@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ type Store interface {
 	Query(ctx context.Context, filter domain.EventFilter) ([]domain.Event, int, error)
 	QueryAgentMetrics(ctx context.Context, agentID uuid.UUID, since time.Time, limit int) ([]domain.AgentMetricPoint, error)
 	GetSummary(ctx context.Context, since time.Time) (*domain.EventSummary, error)
+	Prune(ctx context.Context, opts domain.EventPruneOptions) (int64, error)
 	Stats() domain.EventIngestionStats
 	Ping(ctx context.Context) error
 	Close(ctx context.Context) error
@@ -39,6 +41,7 @@ type Backend interface {
 	Query(ctx context.Context, filter domain.EventFilter) ([]domain.Event, int, error)
 	QueryAgentMetrics(ctx context.Context, agentID uuid.UUID, since time.Time, limit int) ([]domain.AgentMetricPoint, error)
 	GetSummary(ctx context.Context, since time.Time) (*domain.EventSummary, error)
+	Prune(ctx context.Context, opts domain.EventPruneOptions) (int64, error)
 	PruneExpired(ctx context.Context, retentionDays int) error
 	Ping(ctx context.Context) error
 	Close(ctx context.Context) error
@@ -203,6 +206,10 @@ func (s *BufferedStore) GetSummary(ctx context.Context, since time.Time) (*domai
 	return sum, nil
 }
 
+func (s *BufferedStore) Prune(ctx context.Context, opts domain.EventPruneOptions) (int64, error) {
+	return s.backend.Prune(ctx, opts)
+}
+
 func (s *BufferedStore) Stats() domain.EventIngestionStats {
 	return domain.EventIngestionStats{
 		Published:      s.published.Load(),
@@ -348,6 +355,91 @@ func reverseMetricPoints(points []domain.AgentMetricPoint) {
 	}
 }
 
+func bucketDurationForWindow(since, now time.Time) time.Duration {
+	if since.IsZero() {
+		return 24 * time.Hour
+	}
+	span := now.Sub(since)
+	switch {
+	case span <= 20*time.Minute:
+		return time.Minute
+	case span <= 90*time.Minute:
+		return 5 * time.Minute
+	case span <= 8*time.Hour:
+		return 15 * time.Minute
+	case span <= 36*time.Hour:
+		return time.Hour
+	case span <= 10*24*time.Hour:
+		return 6 * time.Hour
+	default:
+		return 24 * time.Hour
+	}
+}
+
+func buildEventTimeline(raw map[int64]map[string]int64, since, now time.Time, bucketDur time.Duration) []domain.EventVolumeBucket {
+	stepSec := int64(bucketDur.Seconds())
+	if stepSec <= 0 {
+		stepSec = 3600
+	}
+
+	if since.IsZero() {
+		if len(raw) == 0 {
+			return []domain.EventVolumeBucket{}
+		}
+		keys := make([]int64, 0, len(raw))
+		for k := range raw {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+		if len(keys) > 60 {
+			keys = keys[len(keys)-60:]
+		}
+		out := make([]domain.EventVolumeBucket, 0, len(keys))
+		for _, k := range keys {
+			cats := raw[k]
+			var total int64
+			copied := make(map[string]int64, len(cats))
+			for cat, cnt := range cats {
+				copied[cat] = cnt
+				total += cnt
+			}
+			out = append(out, domain.EventVolumeBucket{
+				Timestamp:  time.Unix(k, 0).UTC(),
+				Total:      total,
+				ByCategory: copied,
+			})
+		}
+		return out
+	}
+
+	startEpoch := (since.UTC().Unix() / stepSec) * stepSec
+	endEpoch := (now.UTC().Unix() / stepSec) * stepSec
+	if endEpoch < startEpoch {
+		endEpoch = startEpoch
+	}
+	if maxSpan := int64(64) * stepSec; endEpoch-startEpoch > maxSpan {
+		startEpoch = endEpoch - maxSpan
+	}
+
+	buckets := int((endEpoch-startEpoch)/stepSec) + 1
+	out := make([]domain.EventVolumeBucket, 0, buckets)
+	for ts := startEpoch; ts <= endEpoch; ts += stepSec {
+		cats := raw[ts]
+		copied := make(map[string]int64, len(cats))
+		var total int64
+		for cat, cnt := range cats {
+			copied[cat] = cnt
+			total += cnt
+		}
+		out = append(out, domain.EventVolumeBucket{
+			Timestamp:  time.Unix(ts, 0).UTC(),
+			Total:      total,
+			ByCategory: copied,
+		})
+	}
+	return out
+}
+
 func clampLimitOffset(p domain.PageParams, def, max int) (int, int) {
 	limit := p.Limit
 	if limit <= 0 {
@@ -381,8 +473,10 @@ func (*NoopStore) GetSummary(context.Context, time.Time) (*domain.EventSummary, 
 		Driver:     "disabled",
 		ByCategory: map[string]int64{},
 		BySeverity: map[string]int64{},
+		Timeline:   []domain.EventVolumeBucket{},
 	}, nil
 }
+func (*NoopStore) Prune(context.Context, domain.EventPruneOptions) (int64, error) { return 0, nil }
 func (*NoopStore) Stats() domain.EventIngestionStats { return domain.EventIngestionStats{} }
 func (*NoopStore) Ping(context.Context) error        { return nil }
 func (*NoopStore) Close(context.Context) error       { return nil }

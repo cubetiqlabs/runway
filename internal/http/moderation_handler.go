@@ -223,6 +223,45 @@ func (h *ModerationHandler) EventSummary(c fiber.Ctx) error {
 	return c.JSON(sum)
 }
 
+func (h *ModerationHandler) PruneEvents(c fiber.Ctx) error {
+	var req struct {
+		OlderThanDays  int    `json:"older_than_days"`
+		OlderThanHours int    `json:"older_than_hours"`
+		Before         string `json:"before"`
+		Category       string `json:"category"`
+		Severity       string `json:"severity"`
+	}
+	if err := c.Bind().Body(&req); err != nil {
+		return sendError(c, fiber.StatusBadRequest, "bad_request", "invalid event prune payload")
+	}
+
+	var cutoff time.Time
+	switch {
+	case strings.TrimSpace(req.Before) != "":
+		parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(req.Before))
+		if err != nil {
+			return sendError(c, fiber.StatusBadRequest, "bad_request", "before must be an RFC3339 timestamp")
+		}
+		cutoff = parsed.UTC()
+	case req.OlderThanHours > 0:
+		cutoff = time.Now().UTC().Add(-time.Duration(req.OlderThanHours) * time.Hour)
+	case req.OlderThanDays > 0:
+		cutoff = time.Now().UTC().AddDate(0, 0, -req.OlderThanDays)
+	default:
+		return sendError(c, fiber.StatusBadRequest, "bad_request", "older_than_days, older_than_hours, or before is required")
+	}
+
+	res, err := h.dashboardSvc.PruneEvents(c.Context(), domain.EventPruneOptions{
+		Before:   cutoff,
+		Category: strings.TrimSpace(req.Category),
+		Severity: strings.TrimSpace(req.Severity),
+	}, currentUser(c), c.IP())
+	if err != nil {
+		return err
+	}
+	return c.JSON(res)
+}
+
 func (h *ModerationHandler) SettingsStatus(c fiber.Ctx) error {
 	return c.JSON(h.dashboardSvc.GetSettingsStatus(c.Context()))
 }

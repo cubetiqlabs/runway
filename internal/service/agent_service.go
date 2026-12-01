@@ -12,6 +12,7 @@ import (
 	"github.com/cubetiqlabs/runway/internal/crypto"
 	"github.com/cubetiqlabs/runway/internal/domain"
 	"github.com/cubetiqlabs/runway/internal/eventstore"
+	"github.com/cubetiqlabs/runway/internal/orchestrator"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
@@ -294,6 +295,11 @@ func (s *AgentService) GetAgentDetail(ctx context.Context, id uuid.UUID, window 
 					LoadAvg1:           snap.LoadAvg1,
 					CacheHitCount:      snap.CacheHitCount,
 					CacheMissCount:     snap.CacheMissCount,
+					CacheSizeMB:        snap.CacheSizeMB,
+					BuildCacheSizeMB:   snap.BuildCacheSizeMB,
+					DinDCacheSizeMB:    snap.DinDCacheSizeMB,
+					DockerImagesMB:     snap.DockerImagesMB,
+					CacheHitRate:       snap.CacheHitRate,
 				})
 			}
 		}
@@ -411,8 +417,9 @@ type AgentHeartbeatInput struct {
 }
 
 type AgentHeartbeatResponse struct {
-	Status        domain.AgentStatus `json:"status"`
-	CancelTaskIDs []uuid.UUID        `json:"cancel_task_ids"`
+	Status        domain.AgentStatus             `json:"status"`
+	CancelTaskIDs []uuid.UUID                    `json:"cancel_task_ids"`
+	PruneCache    *domain.AgentCachePruneCommand `json:"prune_cache,omitempty"`
 }
 
 func (s *AgentService) Heartbeat(ctx context.Context, agent *domain.Agent, in AgentHeartbeatInput) (*AgentHeartbeatResponse, error) {
@@ -496,6 +503,11 @@ func (s *AgentService) Heartbeat(ctx context.Context, agent *domain.Agent, in Ag
 			"load_avg_1":           in.Metrics.LoadAvg1,
 			"cache_hit_count":      in.Metrics.CacheHitCount,
 			"cache_miss_count":     in.Metrics.CacheMissCount,
+			"cache_size_mb":        in.Metrics.CacheSizeMB,
+			"build_cache_size_mb":  in.Metrics.BuildCacheSizeMB,
+			"dind_cache_size_mb":   in.Metrics.DinDCacheSizeMB,
+			"docker_images_mb":     in.Metrics.DockerImagesMB,
+			"cache_hit_rate":       in.Metrics.CacheHitRate,
 		})
 		s.emitEvent(domain.Event{
 			Category:     domain.EventCategoryAgentMetric,
@@ -506,8 +518,9 @@ func (s *AgentService) Heartbeat(ctx context.Context, agent *domain.Agent, in Ag
 			ResourceType: "agent",
 			ResourceID:   agent.ID.String(),
 			Status:       string(status),
-			Message:      fmt.Sprintf("CPU %.1f%% · RAM %.1f%% · Disk %.1f%%", in.Metrics.CPUUsagePercent, in.Metrics.MemoryUsagePercent, in.Metrics.DiskUsagePercent),
-			Payload:      metricPayload,
+			Message: fmt.Sprintf("CPU %.1f%% · RAM %.1f%% · Disk %.1f%% · Cache %d MB",
+				in.Metrics.CPUUsagePercent, in.Metrics.MemoryUsagePercent, in.Metrics.DiskUsagePercent, in.Metrics.CacheSizeMB),
+			Payload: metricPayload,
 		})
 	}
 
@@ -518,10 +531,119 @@ func (s *AgentService) Heartbeat(ctx context.Context, agent *domain.Agent, in Ag
 	if cancelIDs == nil {
 		cancelIDs = []uuid.UUID{}
 	}
+	var pendingPrune *domain.AgentCachePruneCommand
+	if latest != nil && len(latest.PendingCommand) > 2 {
+		var cmd domain.AgentCachePruneCommand
+		if uErr := json.Unmarshal(latest.PendingCommand, &cmd); uErr == nil && cmd.ID != uuid.Nil {
+			pendingPrune = &cmd
+		}
+	}
 	return &AgentHeartbeatResponse{
 		Status:        status,
 		CancelTaskIDs: cancelIDs,
+		PruneCache:    pendingPrune,
 	}, nil
+}
+
+// RequestCachePrune queues a cache-pruning command delivered to the agent on its next heartbeat.
+func (s *AgentService) RequestCachePrune(ctx context.Context, id uuid.UUID, scope string, actor *domain.User, ip string) (*domain.Agent, *domain.AgentCachePruneCommand, error) {
+	normScope := orchestrator.NormalizeCachePruneScope(scope)
+	if normScope == "" {
+		return nil, nil, fmt.Errorf("%w: invalid cache prune scope %q", domain.ErrValidation, scope)
+	}
+	ag, err := s.agentRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	cmd := domain.AgentCachePruneCommand{
+		ID:          uuid.New(),
+		Scope:       normScope,
+		RequestedBy: actorEmail(actor),
+		RequestedAt: time.Now().UTC(),
+	}
+	rawCmd, err := json.Marshal(cmd)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := s.agentRepo.SetPendingCommand(ctx, id, rawCmd); err != nil {
+		return nil, nil, err
+	}
+	s.appendAudit(ctx, actor, "agent.cache_prune_requested", "agent", id.String(), map[string]any{
+		"name":       ag.Name,
+		"scope":      normScope,
+		"command_id": cmd.ID.String(),
+	}, ip)
+	s.emitEvent(domain.Event{
+		Category:     domain.EventCategoryAgentLifecycle,
+		EventType:    "agent.cache_prune_requested",
+		Severity:     "info",
+		Source:       "control-plane",
+		ActorLabel:   actorEmail(actor),
+		ResourceType: "agent",
+		ResourceID:   id.String(),
+		Status:       normScope,
+		Message:      fmt.Sprintf("Cache prune queued for agent %s (scope: %s)", ag.Name, normScope),
+		IPAddress:    ip,
+	})
+	s.invalidateAgentCache(ctx, id, ag.TokenHash)
+	updated, err := s.agentRepo.GetByID(ctx, id)
+	if err != nil {
+		updated = ag
+	}
+	return updated, &cmd, nil
+}
+
+// ReportCachePruned clears the pending prune command and records freed storage telemetry.
+func (s *AgentService) ReportCachePruned(ctx context.Context, agent *domain.Agent, res domain.AgentCachePruneResult) error {
+	latest, err := s.agentRepo.GetByID(ctx, agent.ID)
+	if err != nil {
+		return err
+	}
+	shouldClear := true
+	if res.CommandID != uuid.Nil && len(latest.PendingCommand) > 2 {
+		var pending domain.AgentCachePruneCommand
+		if uErr := json.Unmarshal(latest.PendingCommand, &pending); uErr == nil && pending.ID != uuid.Nil && pending.ID != res.CommandID {
+			// A newer prune request superseded the one just reported.
+			shouldClear = false
+		}
+	}
+	if shouldClear {
+		if err := s.agentRepo.ClearPendingCommand(ctx, agent.ID); err != nil {
+			return err
+		}
+	}
+	sev := "info"
+	msg := fmt.Sprintf("Agent %s pruned %s cache (%d MB freed, %d volumes, %d images removed)",
+		agent.Name, res.Scope, res.FreedMB, res.VolumesRemoved, res.ImagesRemoved)
+	status := "completed"
+	if strings.TrimSpace(res.Error) != "" {
+		sev = "warn"
+		status = "failed"
+		msg = fmt.Sprintf("Agent %s cache prune failed (%s): %s", agent.Name, res.Scope, res.Error)
+	}
+	payload, _ := json.Marshal(res)
+	s.emitEvent(domain.Event{
+		Category:     domain.EventCategoryAgentLifecycle,
+		EventType:    "agent.cache_pruned",
+		Severity:     sev,
+		Source:       "runway-agent",
+		ActorLabel:   agent.Name,
+		ResourceType: "agent",
+		ResourceID:   agent.ID.String(),
+		Status:       status,
+		Message:      msg,
+		Payload:      payload,
+	})
+	s.appendAudit(ctx, nil, "agent.cache_pruned", "agent", agent.ID.String(), map[string]any{
+		"name":            agent.Name,
+		"scope":           res.Scope,
+		"freed_mb":        res.FreedMB,
+		"volumes_removed": res.VolumesRemoved,
+		"images_removed":  res.ImagesRemoved,
+		"error":           res.Error,
+	}, "")
+	s.invalidateAgentCache(ctx, agent.ID, agent.TokenHash)
+	return nil
 }
 
 type ClaimedTaskPayload struct {

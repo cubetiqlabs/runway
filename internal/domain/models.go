@@ -255,29 +255,56 @@ const (
 )
 
 type AgentMetricsSnapshot struct {
-	CPUUsagePercent    float64   `json:"cpu_usage_percent"`
-	MemoryTotalMB      int       `json:"memory_total_mb"`
-	MemoryUsedMB       int       `json:"memory_used_mb"`
-	MemoryUsagePercent float64   `json:"memory_usage_percent"`
-	DiskTotalGB        float64   `json:"disk_total_gb"`
-	DiskUsedGB         float64   `json:"disk_used_gb"`
-	DiskFreeGB         float64   `json:"disk_free_gb"`
-	DiskUsagePercent   float64   `json:"disk_usage_percent"`
-	LoadAvg1           float64   `json:"load_avg_1"`
-	LoadAvg5           float64   `json:"load_avg_5"`
-	LoadAvg15          float64   `json:"load_avg_15"`
-	UptimeSec          int64     `json:"uptime_sec"`
-	HostUptimeSec      int64     `json:"host_uptime_sec"`
-	SandboxRuntime     string    `json:"sandbox_runtime,omitempty"`
-	IsolatedDinD       bool      `json:"isolated_dind"`
-	CacheHitCount      int64     `json:"cache_hit_count"`
-	CacheMissCount     int64     `json:"cache_miss_count"`
-	CacheSizeMB        int64     `json:"cache_size_mb"`
-	TasksCompleted     int64     `json:"tasks_completed"`
-	TasksFailed        int64     `json:"tasks_failed"`
-	TasksCancelled     int64     `json:"tasks_cancelled"`
-	AvgTaskDurationMS  int64     `json:"avg_task_duration_ms"`
-	CollectedAt        time.Time `json:"collected_at"`
+	CPUUsagePercent         float64    `json:"cpu_usage_percent"`
+	MemoryTotalMB           int        `json:"memory_total_mb"`
+	MemoryUsedMB            int        `json:"memory_used_mb"`
+	MemoryUsagePercent      float64    `json:"memory_usage_percent"`
+	DiskTotalGB             float64    `json:"disk_total_gb"`
+	DiskUsedGB              float64    `json:"disk_used_gb"`
+	DiskFreeGB              float64    `json:"disk_free_gb"`
+	DiskUsagePercent        float64    `json:"disk_usage_percent"`
+	LoadAvg1                float64    `json:"load_avg_1"`
+	LoadAvg5                float64    `json:"load_avg_5"`
+	LoadAvg15               float64    `json:"load_avg_15"`
+	UptimeSec               int64      `json:"uptime_sec"`
+	HostUptimeSec           int64      `json:"host_uptime_sec"`
+	SandboxRuntime          string     `json:"sandbox_runtime,omitempty"`
+	IsolatedDinD            bool       `json:"isolated_dind"`
+	CacheHitCount           int64      `json:"cache_hit_count"`
+	CacheMissCount          int64      `json:"cache_miss_count"`
+	CacheSizeMB             int64      `json:"cache_size_mb"`
+	BuildCacheSizeMB        int64      `json:"build_cache_size_mb"`
+	DinDCacheSizeMB         int64      `json:"dind_cache_size_mb"`
+	DockerImagesMB          int64      `json:"docker_images_mb"`
+	DockerBuildCacheMB      int64      `json:"docker_build_cache_mb"`
+	CacheVolumeCount        int        `json:"cache_volume_count"`
+	DockerImagesCount       int        `json:"docker_images_count"`
+	DockerContainersRunning int        `json:"docker_containers_running"`
+	CacheHitRate            float64    `json:"cache_hit_rate"`
+	LastCachePruneAt        *time.Time `json:"last_cache_prune_at,omitempty"`
+	LastCachePruneFreedMB   int64      `json:"last_cache_prune_freed_mb,omitempty"`
+	TasksCompleted          int64      `json:"tasks_completed"`
+	TasksFailed             int64      `json:"tasks_failed"`
+	TasksCancelled          int64      `json:"tasks_cancelled"`
+	AvgTaskDurationMS       int64      `json:"avg_task_duration_ms"`
+	CollectedAt             time.Time  `json:"collected_at"`
+}
+
+type AgentCachePruneCommand struct {
+	ID          uuid.UUID `json:"id"`
+	Scope       string    `json:"scope"`
+	RequestedBy string    `json:"requested_by,omitempty"`
+	RequestedAt time.Time `json:"requested_at"`
+}
+
+type AgentCachePruneResult struct {
+	CommandID      uuid.UUID `json:"command_id"`
+	Scope          string    `json:"scope"`
+	FreedMB        int64     `json:"freed_mb"`
+	VolumesRemoved int       `json:"volumes_removed"`
+	ImagesRemoved  int       `json:"images_removed"`
+	Error          string    `json:"error,omitempty"`
+	CompletedAt    time.Time `json:"completed_at"`
 }
 
 type AgentTaskStats struct {
@@ -302,6 +329,11 @@ type AgentMetricPoint struct {
 	LoadAvg1           float64   `json:"load_avg_1"`
 	CacheHitCount      int64     `json:"cache_hit_count"`
 	CacheMissCount     int64     `json:"cache_miss_count"`
+	CacheSizeMB        int64     `json:"cache_size_mb"`
+	BuildCacheSizeMB   int64     `json:"build_cache_size_mb"`
+	DinDCacheSizeMB    int64     `json:"dind_cache_size_mb"`
+	DockerImagesMB     int64     `json:"docker_images_mb"`
+	CacheHitRate       float64   `json:"cache_hit_rate"`
 }
 
 type Agent struct {
@@ -324,6 +356,7 @@ type Agent struct {
 	ActiveJobs      int             `json:"active_jobs"`
 	Status          AgentStatus     `json:"status"`
 	Metrics         json.RawMessage `json:"metrics"`
+	PendingCommand  json.RawMessage `json:"pending_command,omitempty"`
 	LastHeartbeatAt *time.Time      `json:"last_heartbeat_at,omitempty"`
 	CreatedAt       time.Time       `json:"created_at"`
 	UpdatedAt       time.Time       `json:"updated_at"`
@@ -419,12 +452,33 @@ type EventIngestionStats struct {
 	BufferCapacity int   `json:"buffer_capacity"`
 }
 
+type EventVolumeBucket struct {
+	Timestamp  time.Time        `json:"timestamp"`
+	Total      int64            `json:"total"`
+	ByCategory map[string]int64 `json:"by_category"`
+}
+
 type EventSummary struct {
-	Driver      string              `json:"driver"`
-	TotalEvents int64               `json:"total_events"`
-	ByCategory  map[string]int64    `json:"by_category"`
-	BySeverity  map[string]int64    `json:"by_severity"`
-	Ingestion   EventIngestionStats `json:"ingestion"`
+	Driver        string              `json:"driver"`
+	TotalEvents   int64               `json:"total_events"`
+	ByCategory    map[string]int64    `json:"by_category"`
+	BySeverity    map[string]int64    `json:"by_severity"`
+	BucketSeconds int                 `json:"bucket_seconds"`
+	Timeline      []EventVolumeBucket `json:"timeline"`
+	Ingestion     EventIngestionStats `json:"ingestion"`
+}
+
+type EventPruneOptions struct {
+	Before   time.Time `json:"before"`
+	Category string    `json:"category,omitempty"`
+	Severity string    `json:"severity,omitempty"`
+}
+
+type EventPruneResult struct {
+	Deleted  int64     `json:"deleted"`
+	Before   time.Time `json:"before"`
+	Category string    `json:"category,omitempty"`
+	Severity string    `json:"severity,omitempty"`
 }
 
 type RunnerLogEntry struct {

@@ -793,3 +793,89 @@ func TestDockerProvisionerRunnerNotAutoRemoved(t *testing.T) {
 		t.Fatal("expected AutoRemove=false on runner container so exit logs remain fetchable before Terminate")
 	}
 }
+
+func TestDockerProvisionerCacheInspectAndPrune(t *testing.T) {
+	var deletedVolumes []string
+	var prunedImages bool
+	var prunedBuild bool
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/system/df":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Images": []map[string]any{
+					{"Size": int64(500 * 1024 * 1024)},
+					{"Size": int64(300 * 1024 * 1024)},
+				},
+				"Containers": []map[string]any{
+					{"State": "running"},
+					{"State": "exited"},
+				},
+				"Volumes": []map[string]any{
+					{"Name": "runway-cache-r-abc", "UsageData": map[string]any{"Size": int64(120 * 1024 * 1024), "RefCount": 0}},
+					{"Name": "runway-dind-cache-r-abc-0", "UsageData": map[string]any{"Size": int64(250 * 1024 * 1024), "RefCount": 1}},
+					{"Name": "runway-dind-cache-r-abc-1", "UsageData": map[string]any{"Size": int64(80 * 1024 * 1024), "RefCount": 0}},
+				},
+				"BuildCache": []map[string]any{
+					{"Size": int64(64 * 1024 * 1024), "InUse": false},
+				},
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/volumes/"):
+			deletedVolumes = append(deletedVolumes, strings.TrimPrefix(r.URL.Path, "/volumes/"))
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/images/prune":
+			prunedImages = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ImagesDeleted":  []any{map[string]any{"Deleted": "sha256:123"}},
+				"SpaceReclaimed": int64(200 * 1024 * 1024),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/build/prune":
+			prunedBuild = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"SpaceReclaimed": int64(64 * 1024 * 1024),
+			})
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer ts.Close()
+
+	prov := NewDockerProvisioner(ts.URL)
+	// Lease DinD slot 0 so prune skips it safely; slot 1 remains dormant.
+	leasedVol, _ := prov.cache.AcquireDinDCacheSlot("r-abc")
+	if leasedVol != "runway-dind-cache-r-abc-0" {
+		t.Fatalf("expected slot 0 volume, got %s", leasedVol)
+	}
+	prov.cache.MarkVolumeHealed("runway-cache-r-abc")
+
+	usage, err := prov.InspectCacheUsage(context.Background())
+	if err != nil {
+		t.Fatalf("InspectCacheUsage failed: %v", err)
+	}
+	if usage.BuildCacheMB != 120 || usage.DinDCacheMB != 330 || usage.DockerImagesMB != 800 ||
+		usage.DockerBuildCacheMB != 64 || usage.CacheVolumeCount != 3 ||
+		usage.ImagesCount != 2 || usage.ContainersRunning != 1 {
+		t.Fatalf("unexpected cache usage breakdown: %+v", usage)
+	}
+
+	report, err := prov.PruneCache(context.Background(), "all")
+	if err != nil {
+		t.Fatalf("PruneCache failed: %v", err)
+	}
+	if report.VolumesRemoved != 2 || report.ImagesRemoved != 1 || !prunedImages || !prunedBuild {
+		t.Fatalf("unexpected prune report: %+v", report)
+	}
+	// 120 + 80 + 200 + 64 = 464 MB freed; leased slot 0 must NOT be deleted.
+	if report.FreedMB != 464 {
+		t.Fatalf("expected 464 MB freed, got %d", report.FreedMB)
+	}
+	for _, deleted := range deletedVolumes {
+		if deleted == leasedVol {
+			t.Fatalf("leased DinD volume %s must not be removed during active job", leasedVol)
+		}
+	}
+	if prov.cache.IsVolumeHealed("runway-cache-r-abc") {
+		t.Fatal("expected ForgetVolume to clear healed status on removed build cache volume")
+	}
+}

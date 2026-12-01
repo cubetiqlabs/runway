@@ -52,6 +52,71 @@ func (e *NativeExecutor) CacheStats() (hits, misses int64) {
 	return e.cache.Stats()
 }
 
+func (e *NativeExecutor) InspectCache(_ context.Context) CacheUsageReport {
+	buildRoot := filepath.Join(e.workDir, "build-cache")
+	entries, err := os.ReadDir(buildRoot)
+	if err != nil {
+		return CacheUsageReport{}
+	}
+	vols := 0
+	for _, ent := range entries {
+		if ent.IsDir() {
+			vols++
+		}
+	}
+	return CacheUsageReport{
+		CacheVolumeCount: vols,
+	}
+}
+
+func (e *NativeExecutor) PruneCache(_ context.Context, scope string) (CachePruneReport, error) {
+	norm := orchestrator.NormalizeCachePruneScope(scope)
+	if norm == "" {
+		return CachePruneReport{Scope: scope}, fmt.Errorf("%w: invalid prune cache scope %q", domain.ErrValidation, scope)
+	}
+	report := CachePruneReport{Scope: norm}
+	if norm != "all" && norm != "build_cache" {
+		return report, nil
+	}
+
+	buildRoot := filepath.Join(e.workDir, "build-cache")
+	entries, err := os.ReadDir(buildRoot)
+	if err != nil {
+		return report, nil
+	}
+	var freedBytes int64
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		dirPath := filepath.Join(buildRoot, ent.Name())
+		sz := dirBytes(dirPath)
+		if remErr := os.RemoveAll(dirPath); remErr == nil {
+			report.VolumesRemoved++
+			freedBytes += sz
+			if e.cache != nil {
+				e.cache.ForgetVolume(dirPath)
+			}
+		}
+	}
+	report.FreedMB = freedBytes / (1024 * 1024)
+	return report, nil
+}
+
+func dirBytes(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, infoErr := d.Info(); infoErr == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
 func (e *NativeExecutor) Execute(ctx context.Context, task *TaskPayload) error {
 	return e.ExecuteWithLogs(ctx, task, nil)
 }

@@ -1426,3 +1426,302 @@ func (d *DockerProvisioner) recordAndMaybeRefreshLatest(image string, pulledNow 
 		d.pullMu.Unlock()
 	}()
 }
+
+// DockerCacheUsage summarizes disk usage across Runway cache volumes, Docker images, and BuildKit cache.
+type DockerCacheUsage struct {
+	BuildCacheMB      int64 `json:"build_cache_size_mb"`
+	DinDCacheMB       int64 `json:"dind_cache_size_mb"`
+	DockerImagesMB    int64 `json:"docker_images_mb"`
+	DockerBuildCacheMB int64 `json:"docker_build_cache_mb"`
+	CacheVolumeCount  int   `json:"cache_volume_count"`
+	ImagesCount       int   `json:"docker_images_count"`
+	ContainersRunning int   `json:"docker_containers_running"`
+}
+
+// PruneCacheReport summarizes resources reclaimed by a cache prune run.
+type PruneCacheReport struct {
+	Scope          string `json:"scope"`
+	FreedMB        int64  `json:"freed_mb"`
+	VolumesRemoved int    `json:"volumes_removed"`
+	ImagesRemoved  int    `json:"images_removed"`
+}
+
+type dockerSystemDFResponse struct {
+	Images []struct {
+		Size int64 `json:"Size"`
+	} `json:"Images"`
+	Containers []struct {
+		State string `json:"State"`
+	} `json:"Containers"`
+	Volumes []struct {
+		Name      string `json:"Name"`
+		UsageData struct {
+			Size     int64 `json:"Size"`
+			RefCount int64 `json:"RefCount"`
+		} `json:"UsageData"`
+	} `json:"Volumes"`
+	BuildCache []struct {
+		Size  int64 `json:"Size"`
+		InUse bool  `json:"InUse"`
+	} `json:"BuildCache"`
+}
+
+// InspectCacheUsage queries the Docker Engine for Runway volume, image, and build cache usage.
+func (d *DockerProvisioner) InspectCacheUsage(ctx context.Context) (DockerCacheUsage, error) {
+	var usage DockerCacheUsage
+	df, err := d.fetchSystemDF(ctx)
+	if err != nil {
+		// Fall back cleanly to listing volumes if /system/df is unavailable or timed out.
+		vols, volErr := d.listDockerVolumes(ctx)
+		if volErr != nil {
+			return usage, err
+		}
+		for _, v := range vols {
+			if strings.HasPrefix(v, "runway-cache-") || strings.HasPrefix(v, "runway-dind-cache-") {
+				usage.CacheVolumeCount++
+			}
+		}
+		return usage, nil
+	}
+
+	var buildBytes, dindBytes, imgBytes, buildKitBytes int64
+	for _, v := range df.Volumes {
+		sz := v.UsageData.Size
+		if sz < 0 {
+			sz = 0
+		}
+		switch {
+		case strings.HasPrefix(v.Name, "runway-cache-"):
+			buildBytes += sz
+			usage.CacheVolumeCount++
+		case strings.HasPrefix(v.Name, "runway-dind-cache-"):
+			dindBytes += sz
+			usage.CacheVolumeCount++
+		}
+	}
+	for _, img := range df.Images {
+		if img.Size > 0 {
+			imgBytes += img.Size
+		}
+	}
+	for _, bc := range df.BuildCache {
+		if bc.Size > 0 {
+			buildKitBytes += bc.Size
+		}
+	}
+	for _, c := range df.Containers {
+		if strings.EqualFold(strings.TrimSpace(c.State), "running") {
+			usage.ContainersRunning++
+		}
+	}
+
+	usage.BuildCacheMB = buildBytes / (1024 * 1024)
+	usage.DinDCacheMB = dindBytes / (1024 * 1024)
+	usage.DockerImagesMB = imgBytes / (1024 * 1024)
+	usage.DockerBuildCacheMB = buildKitBytes / (1024 * 1024)
+	usage.ImagesCount = len(df.Images)
+	return usage, nil
+}
+
+// NormalizeCachePruneScope validates and normalizes a requested cache prune scope.
+func NormalizeCachePruneScope(scope string) string {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "", "all":
+		return "all"
+	case "build_cache", "build-cache":
+		return "build_cache"
+	case "dind_cache", "dind-cache":
+		return "dind_cache"
+	case "docker_unused", "docker-unused", "images":
+		return "docker_unused"
+	default:
+		return ""
+	}
+}
+
+// PruneCache removes dormant Runway build cache / DinD volumes and unused Docker artifacts for the given scope.
+func (d *DockerProvisioner) PruneCache(ctx context.Context, scope string) (PruneCacheReport, error) {
+	normScope := NormalizeCachePruneScope(scope)
+	if normScope == "" {
+		return PruneCacheReport{}, fmt.Errorf("%w: invalid prune cache scope %q", domain.ErrValidation, scope)
+	}
+	report := PruneCacheReport{Scope: normScope}
+
+	volumeSizes := make(map[string]int64)
+	var volumeNames []string
+	if df, err := d.fetchSystemDF(ctx); err == nil {
+		for _, v := range df.Volumes {
+			volumeNames = append(volumeNames, v.Name)
+			if v.UsageData.Size > 0 {
+				volumeSizes[v.Name] = v.UsageData.Size
+			}
+		}
+	} else if vols, volErr := d.listDockerVolumes(ctx); volErr == nil {
+		volumeNames = vols
+	}
+
+	var freedBytes int64
+	if normScope == "all" || normScope == "build_cache" || normScope == "dind_cache" {
+		for _, name := range volumeNames {
+			isBuild := strings.HasPrefix(name, "runway-cache-")
+			isDinD := strings.HasPrefix(name, "runway-dind-cache-")
+			if !isBuild && !isDinD {
+				continue
+			}
+			if normScope == "build_cache" && !isBuild {
+				continue
+			}
+			if normScope == "dind_cache" && !isDinD {
+				continue
+			}
+			if isDinD && d.cache != nil && d.cache.IsVolumeLeased(name) {
+				continue
+			}
+			removed, err := d.tryRemoveVolumeUnforced(ctx, name)
+			if err != nil || !removed {
+				continue
+			}
+			if d.cache != nil {
+				d.cache.ForgetVolume(name)
+			}
+			report.VolumesRemoved++
+			freedBytes += volumeSizes[name]
+		}
+	}
+
+	if normScope == "all" || normScope == "docker_unused" {
+		imgCount, imgReclaimed := d.pruneDockerImages(ctx)
+		report.ImagesRemoved += imgCount
+		freedBytes += imgReclaimed
+
+		bcReclaimed := d.pruneDockerBuildCache(ctx)
+		freedBytes += bcReclaimed
+	}
+
+	report.FreedMB = freedBytes / (1024 * 1024)
+	return report, nil
+}
+
+func (d *DockerProvisioner) fetchSystemDF(ctx context.Context) (*dockerSystemDFResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.baseURL+"/system/df", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("docker system df failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var out dockerSystemDFResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (d *DockerProvisioner) listDockerVolumes(ctx context.Context) ([]string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.baseURL+"/volumes", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("docker list volumes failed (%d)", resp.StatusCode)
+	}
+	var out struct {
+		Volumes []struct {
+			Name string `json:"Name"`
+		} `json:"Volumes"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(out.Volumes))
+	for _, v := range out.Volumes {
+		if v.Name != "" {
+			names = append(names, v.Name)
+		}
+	}
+	return names, nil
+}
+
+func (d *DockerProvisioner) tryRemoveVolumeUnforced(ctx context.Context, volumeName string) (bool, error) {
+	if strings.TrimSpace(volumeName) == "" {
+		return false, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, fmt.Sprintf("%s/volumes/%s", d.baseURL, url.PathEscape(volumeName)), nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusNoContent:
+		return true, nil
+	case http.StatusNotFound, http.StatusConflict:
+		// Volume in use by a running job (409) or already removed (404): skip safely.
+		return false, nil
+	default:
+		return false, fmt.Errorf("docker remove volume failed (%d)", resp.StatusCode)
+	}
+}
+
+func (d *DockerProvisioner) pruneDockerImages(ctx context.Context) (deletedCount int, reclaimed int64) {
+	endpoint := d.baseURL + "/images/prune?filters=" + url.QueryEscape(`{"dangling":{"true":true}}`)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return 0, 0
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return 0, 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return 0, 0
+	}
+	var out struct {
+		ImagesDeleted  []json.RawMessage `json:"ImagesDeleted"`
+		SpaceReclaimed int64             `json:"SpaceReclaimed"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil {
+		return 0, 0
+	}
+	return len(out.ImagesDeleted), out.SpaceReclaimed
+}
+
+func (d *DockerProvisioner) pruneDockerBuildCache(ctx context.Context) int64 {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.baseURL+"/build/prune", nil)
+	if err != nil {
+		return 0
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return 0
+	}
+	var out struct {
+		SpaceReclaimed int64 `json:"SpaceReclaimed"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil {
+		return 0
+	}
+	return out.SpaceReclaimed
+}

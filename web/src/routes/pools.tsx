@@ -123,12 +123,38 @@ const EMPTY_FORM: PoolFormValues = {
   enabled: true,
 }
 
+function poolToFormValues(p: RunnerPool | null): PoolFormValues {
+  if (!p) return EMPTY_FORM
+  return {
+    id: p.id,
+    name: p.name ?? "",
+    slug: p.slug ?? "",
+    description: p.description ?? "",
+    labelsText: Array.isArray(p.labels) ? p.labels.join(", ") : "",
+    os: p.os || "linux",
+    arch: p.arch || "x64",
+    vcpu: String(p.vcpu ?? 4),
+    memory_mb: String(p.memory_mb ?? 8192),
+    disk_gb: String(p.disk_gb ?? 40),
+    max_concurrency: String(p.max_concurrency ?? 10),
+    provider: (p.provider || "simulated") as "simulated" | "docker" | "agent",
+    container_image: p.container_image ?? "",
+    build_profile: (p.build_profile || "standard") as "standard" | "fast" | "ultra",
+    cache_enabled: p.cache_enabled ?? true,
+    cache_scope: (p.cache_scope || "repo") as "repo" | "pool" | "none",
+    cache_max_gb: String(p.cache_max_gb ?? 20),
+    sandbox_mode: p.sandbox_mode || "auto",
+    enabled: p.enabled ?? true,
+  }
+}
+
 function PoolsPage() {
   const queryClient = useQueryClient()
   const [page, setPage] = useState(1)
   const pageSize = 20
   const [dialogOpen, setDialogOpen] = useState(false)
-  const [editingId, setEditingId] = useState("")
+  const [editingPool, setEditingPool] = useState<RunnerPool | null>(null)
+  const [formSession, setFormSession] = useState(0)
   const [deleteTarget, setDeleteTarget] = useState<RunnerPool | null>(null)
 
   const poolsQuery = useQuery({
@@ -150,6 +176,7 @@ function PoolsPage() {
     onSuccess: (_res, vars) => {
       toast.success(vars.id ? "Runner pool updated" : "Runner pool created")
       setDialogOpen(false)
+      setEditingPool(null)
       void queryClient.invalidateQueries({ queryKey: ["pools"] })
       void queryClient.invalidateQueries({ queryKey: queryKeys.overview })
     },
@@ -184,68 +211,15 @@ function PoolsPage() {
     },
   })
 
-  const form = useForm({
-    defaultValues: EMPTY_FORM,
-    validators: {
-      onSubmit: poolFormSchema,
-    },
-    onSubmit: async ({ value }) => {
-      const payload: Partial<RunnerPool> = {
-        name: value.name.trim(),
-        slug: value.slug.trim() || undefined,
-        description: value.description.trim(),
-        labels: value.labelsText
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean),
-        os: value.os,
-        arch: value.arch,
-        vcpu: Number(value.vcpu) || 4,
-        memory_mb: Number(value.memory_mb) || 8192,
-        disk_gb: Number(value.disk_gb) || 40,
-        max_concurrency: Number(value.max_concurrency) || 10,
-        provider: value.provider,
-        container_image: value.container_image.trim(),
-        build_profile: value.build_profile as BuildProfile,
-        cache_enabled: value.cache_enabled,
-        cache_scope: value.cache_scope as CacheScope,
-        cache_max_gb: Number(value.cache_max_gb) || 20,
-        sandbox_mode: value.sandbox_mode,
-        enabled: value.enabled,
-      }
-      await saveMutation.mutateAsync({ id: value.id || undefined, payload })
-    },
-  })
-
   const openCreate = () => {
-    setEditingId("")
-    form.reset(EMPTY_FORM)
+    setEditingPool(null)
+    setFormSession((n) => n + 1)
     setDialogOpen(true)
   }
 
   const openEdit = (p: RunnerPool) => {
-    setEditingId(p.id)
-    form.reset({
-      id: p.id,
-      name: p.name,
-      slug: p.slug,
-      description: p.description,
-      labelsText: p.labels.join(", "),
-      os: p.os,
-      arch: p.arch,
-      vcpu: String(p.vcpu),
-      memory_mb: String(p.memory_mb),
-      disk_gb: String(p.disk_gb),
-      max_concurrency: String(p.max_concurrency),
-      provider: p.provider,
-      container_image: p.container_image,
-      build_profile: (p.build_profile || "standard") as "standard" | "fast" | "ultra",
-      cache_enabled: p.cache_enabled ?? true,
-      cache_scope: (p.cache_scope || "repo") as "repo" | "pool" | "none",
-      cache_max_gb: String(p.cache_max_gb || 20),
-      sandbox_mode: p.sandbox_mode || "auto",
-      enabled: p.enabled,
-    })
+    setEditingPool(p)
+    setFormSession((n) => n + 1)
     setDialogOpen(true)
   }
 
@@ -392,23 +366,115 @@ function PoolsPage() {
         </div>
       )}
 
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+      <Dialog
+        open={dialogOpen}
+        onOpenChange={(open) => {
+          setDialogOpen(open)
+          if (!open) setEditingPool(null)
+        }}
+      >
         <DialogContent className="sm:max-w-lg max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>{editingId ? "Edit Runner Pool" : "Create Runner Pool"}</DialogTitle>
+            <DialogTitle>{editingPool ? "Edit Runner Pool" : "Create Runner Pool"}</DialogTitle>
             <DialogDescription>
               Jobs whose GitHub Actions <code className="font-mono">runs-on</code> labels match
               this pool will route here with configured cache and Ultra Build optimizations.
             </DialogDescription>
           </DialogHeader>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              e.stopPropagation()
-              void form.handleSubmit()
-            }}
-            className="space-y-3"
-          >
+          {dialogOpen && (
+            <PoolFormBody
+              key={`${editingPool?.id ?? "new"}-${formSession}`}
+              initialValues={poolToFormValues(editingPool)}
+              isSaving={saveMutation.isPending}
+              onCancel={() => {
+                setDialogOpen(false)
+                setEditingPool(null)
+              }}
+              onSubmit={async (value) => {
+                const payload: Partial<RunnerPool> = {
+                  name: value.name.trim(),
+                  slug: value.slug.trim() || undefined,
+                  description: value.description.trim(),
+                  labels: value.labelsText
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                  os: value.os,
+                  arch: value.arch,
+                  vcpu: Number(value.vcpu) || 4,
+                  memory_mb: Number(value.memory_mb) || 8192,
+                  disk_gb: Number(value.disk_gb) || 40,
+                  max_concurrency: Number(value.max_concurrency) || 10,
+                  provider: value.provider,
+                  container_image: value.container_image.trim(),
+                  build_profile: value.build_profile as BuildProfile,
+                  cache_enabled: value.cache_enabled,
+                  cache_scope: value.cache_scope as CacheScope,
+                  cache_max_gb: Number(value.cache_max_gb) || 20,
+                  sandbox_mode: value.sandbox_mode,
+                  enabled: value.enabled,
+                }
+                await saveMutation.mutateAsync({ id: editingPool?.id || value.id || undefined, payload })
+              }}
+            />
+          )}
+        </DialogContent>
+      </Dialog>
+
+      <AlertDialog open={Boolean(deleteTarget)} onOpenChange={(o) => !o && setDeleteTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete Runner Pool?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Are you sure you want to delete <strong>{deleteTarget?.name}</strong>? Existing
+              historical job records will remain intact.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => deleteTarget && deleteMutation.mutate(deleteTarget.id)}
+            >
+              Delete Pool
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  )
+}
+
+function PoolFormBody({
+  initialValues,
+  isSaving,
+  onCancel,
+  onSubmit,
+}: {
+  initialValues: PoolFormValues
+  isSaving: boolean
+  onCancel: () => void
+  onSubmit: (value: PoolFormValues) => Promise<void>
+}) {
+  const form = useForm({
+    defaultValues: initialValues,
+    validators: {
+      onSubmit: poolFormSchema,
+    },
+    onSubmit: async ({ value }) => {
+      await onSubmit(value)
+    },
+  })
+
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        void form.handleSubmit()
+      }}
+      className="space-y-3"
+    >
             <div className="grid gap-3 sm:grid-cols-2">
               <form.Field name="name">
                 {(field) => {
@@ -691,41 +757,17 @@ function PoolsPage() {
             </div>
 
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setDialogOpen(false)}>
+              <Button type="button" variant="outline" onClick={onCancel}>
                 Cancel
               </Button>
               <form.Subscribe selector={(state) => state.isSubmitting}>
                 {(isSubmitting) => (
-                  <Button type="submit" disabled={isSubmitting || saveMutation.isPending}>
-                    {isSubmitting || saveMutation.isPending ? "Saving..." : "Save Pool"}
+                  <Button type="submit" disabled={isSubmitting || isSaving}>
+                    {isSubmitting || isSaving ? "Saving..." : "Save Pool"}
                   </Button>
                 )}
               </form.Subscribe>
             </DialogFooter>
           </form>
-        </DialogContent>
-      </Dialog>
-
-      <AlertDialog open={Boolean(deleteTarget)} onOpenChange={(o) => !o && setDeleteTarget(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete Runner Pool?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Are you sure you want to delete <strong>{deleteTarget?.name}</strong>? Existing
-              historical job records will remain intact.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              onClick={() => deleteTarget && deleteMutation.mutate(deleteTarget.id)}
-            >
-              Delete Pool
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </div>
   )
 }

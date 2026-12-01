@@ -102,6 +102,7 @@ function AgentsPage() {
   const [sortDir, setSortDir] = useState<SortDirection>("desc")
 
   const [createOpen, setCreateOpen] = useState(false)
+  const [formSession, setFormSession] = useState(0)
   const [issued, setIssued] = useState<RegisterAgentResponse | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<Agent | null>(null)
 
@@ -155,7 +156,6 @@ function AgentsPage() {
       }),
     onSuccess: (res) => {
       setCreateOpen(false)
-      form.reset(INITIAL_FORM)
       setIssued(res)
       void queryClient.invalidateQueries({ queryKey: ["agents"] })
       void queryClient.invalidateQueries({ queryKey: queryKeys.overview })
@@ -218,16 +218,6 @@ function AgentsPage() {
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Failed to delete agent")
-    },
-  })
-
-  const form = useForm({
-    defaultValues: INITIAL_FORM,
-    validators: {
-      onSubmit: agentFormSchema,
-    },
-    onSubmit: async ({ value }) => {
-      await registerMutation.mutateAsync(value)
     },
   })
 
@@ -306,23 +296,30 @@ function AgentsPage() {
       },
       {
         id: "metrics",
-        header: "Resources",
+        header: "Resources & Cache",
         cell: (a) => {
           const m = a.metrics
           if (!m || m.collected_at === undefined) {
             return <span className="text-[11px] text-muted-foreground">—</span>
           }
+          const totalHits = (m.cache_hit_count ?? 0) + (m.cache_miss_count ?? 0)
+          const hitRate =
+            m.cache_hit_rate !== undefined && m.cache_hit_rate > 0
+              ? m.cache_hit_rate
+              : totalHits > 0
+                ? ((m.cache_hit_count ?? 0) * 100) / totalHits
+                : 0
           return (
             <div className="font-mono text-[11px] whitespace-nowrap space-y-0.5">
               <div>
                 CPU {Number(m.cpu_usage_percent ?? 0).toFixed(0)}% · RAM{" "}
-                {Number(m.memory_usage_percent ?? 0).toFixed(0)}%
+                {Number(m.memory_usage_percent ?? 0).toFixed(0)}% · Disk{" "}
+                {Number(m.disk_usage_percent ?? 0).toFixed(0)}%
               </div>
               <div className="text-[10px] text-muted-foreground">
-                Disk {Number(m.disk_usage_percent ?? 0).toFixed(0)}%
-                {m.cache_hit_count || m.cache_miss_count
-                  ? ` · Cache ${m.cache_hit_count ?? 0}/${(m.cache_hit_count ?? 0) + (m.cache_miss_count ?? 0)}`
-                  : ""}
+                Cache {Number(m.cache_size_mb ?? 0).toLocaleString()} MB
+                {totalHits > 0 ? ` · ${hitRate.toFixed(0)}% hit` : ""}
+                {a.pending_command?.id ? " · pruning…" : ""}
               </div>
             </div>
           )
@@ -461,7 +458,7 @@ function AgentsPage() {
             type="button"
             size="sm"
             onClick={() => {
-              form.reset(INITIAL_FORM)
+              setFormSession((n) => n + 1)
               setCreateOpen(true)
             }}
           >
@@ -572,167 +569,17 @@ function AgentsPage() {
               <code className="font-mono">runway-agent</code>.
             </DialogDescription>
           </DialogHeader>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              e.stopPropagation()
-              void form.handleSubmit()
-            }}
-            className="space-y-3"
-          >
-            <form.Field
-              name="name"
-              validators={{
-                onBlur: ({ value }) => (!value.trim() ? "Agent name is required." : undefined),
+          {createOpen && (
+            <RegisterAgentFormBody
+              key={`register-agent-${formSession}`}
+              poolOptions={poolOptions}
+              isSaving={registerMutation.isPending}
+              onCancel={() => setCreateOpen(false)}
+              onSubmit={async (value) => {
+                await registerMutation.mutateAsync(value)
               }}
-            >
-              {(field) => {
-                const isInvalid =
-                  (field.state.meta.isTouched || form.state.submissionAttempts > 0) &&
-                  field.state.meta.errors.length > 0
-                return (
-                  <Field data-invalid={isInvalid || undefined}>
-                    <FieldLabel htmlFor="agent-name">Agent Name</FieldLabel>
-                    <Input
-                      id="agent-name"
-                      required
-                      value={field.state.value}
-                      onBlur={field.handleBlur}
-                      onChange={(e) => field.handleChange(e.target.value)}
-                      placeholder="build-mac-m3-01"
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                      aria-invalid={isInvalid ? "true" : "false"}
-                      aria-describedby={isInvalid ? "agent-name-err" : undefined}
-                    />
-                    <FieldError
-                      id="agent-name-err"
-                      errors={
-                        isInvalid
-                          ? field.state.meta.errors.map((err) =>
-                              typeof err === "string" ? { message: err } : err
-                            )
-                          : []
-                      }
-                    />
-                  </Field>
-                )
-              }}
-            </form.Field>
-
-            <div className="grid gap-3 sm:grid-cols-3">
-              <form.Field name="os">
-                {(field) => (
-                  <Field>
-                    <FieldLabel htmlFor="agent-os">OS</FieldLabel>
-                    <SearchableCombobox
-                      id="agent-os"
-                      ariaLabel="Agent operating system"
-                      options={OS_OPTIONS}
-                      value={field.state.value}
-                      onValueChange={(v) => field.handleChange(v || "linux")}
-                      placeholder="Search OS..."
-                    />
-                  </Field>
-                )}
-              </form.Field>
-
-              <form.Field name="arch">
-                {(field) => (
-                  <Field>
-                    <FieldLabel htmlFor="agent-arch">Arch</FieldLabel>
-                    <SearchableCombobox
-                      id="agent-arch"
-                      ariaLabel="Agent CPU architecture"
-                      options={ARCH_OPTIONS}
-                      value={field.state.value}
-                      onValueChange={(v) => field.handleChange(v || "x64")}
-                      placeholder="Search arch..."
-                    />
-                  </Field>
-                )}
-              </form.Field>
-
-              <form.Field name="max_concurrency">
-                {(field) => (
-                  <Field>
-                    <FieldLabel htmlFor="agent-concurrency">Concurrency</FieldLabel>
-                    <Input
-                      id="agent-concurrency"
-                      inputMode="numeric"
-                      value={field.state.value}
-                      onBlur={field.handleBlur}
-                      onChange={(e) => field.handleChange(e.target.value)}
-                    />
-                  </Field>
-                )}
-              </form.Field>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <form.Field name="runtime">
-                {(field) => (
-                  <Field>
-                    <FieldLabel htmlFor="agent-runtime">Preferred Runtime</FieldLabel>
-                    <SearchableCombobox
-                      id="agent-runtime"
-                      ariaLabel="Preferred runtime"
-                      options={RUNTIME_OPTIONS}
-                      value={field.state.value}
-                      onValueChange={(v) => field.handleChange(v || "auto")}
-                      placeholder="Search runtime..."
-                    />
-                  </Field>
-                )}
-              </form.Field>
-
-              <form.Field name="pool_id">
-                {(field) => (
-                  <Field>
-                    <FieldLabel htmlFor="agent-pool">Bind to Pool (optional)</FieldLabel>
-                    <SearchableCombobox
-                      id="agent-pool"
-                      ariaLabel="Bind agent to runner pool"
-                      options={poolOptions}
-                      value={field.state.value}
-                      onValueChange={(v) => field.handleChange(v || "any")}
-                      placeholder="Search runner pool..."
-                    />
-                  </Field>
-                )}
-              </form.Field>
-            </div>
-
-            <form.Field name="labelsText">
-              {(field) => (
-                <Field>
-                  <FieldLabel htmlFor="agent-labels">
-                    Extra Labels (comma-separated, optional)
-                  </FieldLabel>
-                  <Input
-                    id="agent-labels"
-                    value={field.state.value}
-                    onBlur={field.handleBlur}
-                    onChange={(e) => field.handleChange(e.target.value)}
-                    placeholder="runway-ubuntu-4vcpu, gpu"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                  />
-                </Field>
-              )}
-            </form.Field>
-
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={registerMutation.isPending}>
-                {registerMutation.isPending ? "Registering..." : "Create Agent Token"}
-              </Button>
-            </DialogFooter>
-          </form>
+            />
+          )}
         </DialogContent>
       </Dialog>
 
@@ -850,5 +697,193 @@ function AgentsPage() {
         </AlertDialogContent>
       </AlertDialog>
     </div>
+  )
+}
+
+function RegisterAgentFormBody({
+  poolOptions,
+  isSaving,
+  onCancel,
+  onSubmit,
+}: {
+  poolOptions: ComboboxOption[]
+  isSaving: boolean
+  onCancel: () => void
+  onSubmit: (value: AgentFormValues) => Promise<void>
+}) {
+  const form = useForm({
+    defaultValues: INITIAL_FORM,
+    validators: {
+      onSubmit: agentFormSchema,
+    },
+    onSubmit: async ({ value }) => {
+      await onSubmit(value)
+    },
+  })
+
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        void form.handleSubmit()
+      }}
+      className="space-y-3"
+    >
+      <form.Field
+        name="name"
+        validators={{
+          onBlur: ({ value }) => (!value.trim() ? "Agent name is required." : undefined),
+        }}
+      >
+        {(field) => {
+          const isInvalid =
+            (field.state.meta.isTouched || form.state.submissionAttempts > 0) &&
+            field.state.meta.errors.length > 0
+          return (
+            <Field data-invalid={isInvalid || undefined}>
+              <FieldLabel htmlFor="agent-name">Agent Name</FieldLabel>
+              <Input
+                id="agent-name"
+                required
+                value={field.state.value}
+                onBlur={field.handleBlur}
+                onChange={(e) => field.handleChange(e.target.value)}
+                placeholder="build-mac-m3-01"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                aria-invalid={isInvalid ? "true" : "false"}
+                aria-describedby={isInvalid ? "agent-name-err" : undefined}
+              />
+              <FieldError
+                id="agent-name-err"
+                errors={
+                  isInvalid
+                    ? field.state.meta.errors.map((err) =>
+                        typeof err === "string" ? { message: err } : err
+                      )
+                    : []
+                }
+              />
+            </Field>
+          )
+        }}
+      </form.Field>
+
+      <div className="grid gap-3 sm:grid-cols-3">
+        <form.Field name="os">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="agent-os">OS</FieldLabel>
+              <SearchableCombobox
+                id="agent-os"
+                ariaLabel="Agent operating system"
+                options={OS_OPTIONS}
+                value={field.state.value}
+                onValueChange={(v) => field.handleChange(v || "linux")}
+                placeholder="Search OS..."
+              />
+            </Field>
+          )}
+        </form.Field>
+
+        <form.Field name="arch">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="agent-arch">Arch</FieldLabel>
+              <SearchableCombobox
+                id="agent-arch"
+                ariaLabel="Agent CPU architecture"
+                options={ARCH_OPTIONS}
+                value={field.state.value}
+                onValueChange={(v) => field.handleChange(v || "x64")}
+                placeholder="Search arch..."
+              />
+            </Field>
+          )}
+        </form.Field>
+
+        <form.Field name="max_concurrency">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="agent-concurrency">Concurrency</FieldLabel>
+              <Input
+                id="agent-concurrency"
+                inputMode="numeric"
+                value={field.state.value}
+                onBlur={field.handleBlur}
+                onChange={(e) => field.handleChange(e.target.value)}
+              />
+            </Field>
+          )}
+        </form.Field>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <form.Field name="runtime">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="agent-runtime">Preferred Runtime</FieldLabel>
+              <SearchableCombobox
+                id="agent-runtime"
+                ariaLabel="Preferred runtime"
+                options={RUNTIME_OPTIONS}
+                value={field.state.value}
+                onValueChange={(v) => field.handleChange(v || "auto")}
+                placeholder="Search runtime..."
+              />
+            </Field>
+          )}
+        </form.Field>
+
+        <form.Field name="pool_id">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="agent-pool">Bind to Pool (optional)</FieldLabel>
+              <SearchableCombobox
+                id="agent-pool"
+                ariaLabel="Bind agent to runner pool"
+                options={poolOptions}
+                value={field.state.value}
+                onValueChange={(v) => field.handleChange(v || "any")}
+                placeholder="Search runner pool..."
+              />
+            </Field>
+          )}
+        </form.Field>
+      </div>
+
+      <form.Field name="labelsText">
+        {(field) => (
+          <Field>
+            <FieldLabel htmlFor="agent-labels">Extra Labels (comma-separated, optional)</FieldLabel>
+            <Input
+              id="agent-labels"
+              value={field.state.value}
+              onBlur={field.handleBlur}
+              onChange={(e) => field.handleChange(e.target.value)}
+              placeholder="runway-ubuntu-4vcpu, gpu"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+            />
+          </Field>
+        )}
+      </form.Field>
+
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={onCancel}>
+          Cancel
+        </Button>
+        <form.Subscribe selector={(state) => state.isSubmitting}>
+          {(isSubmitting) => (
+            <Button type="submit" disabled={isSubmitting || isSaving}>
+              {isSubmitting || isSaving ? "Registering..." : "Create Agent Token"}
+            </Button>
+          )}
+        </form.Subscribe>
+      </DialogFooter>
+    </form>
   )
 }

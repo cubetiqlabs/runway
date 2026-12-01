@@ -132,6 +132,14 @@ func TestServerSecurityAndRouting(t *testing.T) {
 	if err != nil || resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on unauthenticated /api/v1/agent/heartbeat, got %d %v", resp.StatusCode, err)
 	}
+	resp, err = app.Test(httptest.NewRequest(http.MethodPost, "/api/v1/events/prune", nil))
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /api/v1/events/prune, got %d %v", resp.StatusCode, err)
+	}
+	resp, err = app.Test(httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+uuid.NewString()+"/prune-cache", nil))
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /api/v1/agents/:id/prune-cache, got %d %v", resp.StatusCode, err)
+	}
 
 	// 3. Unknown API route outside v1 auth returns JSON 404 (not SPA HTML), and unauthenticated v1 returns 401
 	resp, err = app.Test(httptest.NewRequest(http.MethodGet, "/api/nonexistent", nil))

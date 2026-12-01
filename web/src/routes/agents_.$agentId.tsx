@@ -10,12 +10,14 @@ import {
   Delete02Icon,
   Key01Icon,
   Copy01Icon,
+  CleaningBucketIcon,
 } from "@hugeicons/core-free-icons"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { AreaLineMetricChart, type TimeSeriesPoint } from "@/components/ui/chart"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Field, FieldLabel } from "@/components/ui/field"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
@@ -83,6 +85,31 @@ type AgentMetricKey =
   | "memory_usage_percent"
   | "disk_usage_percent"
   | "load_avg_1"
+  | "cache_size_mb"
+  | "cache_hit_rate"
+
+const PRUNE_SCOPE_OPTIONS = [
+  {
+    value: "all",
+    label: "All Caches",
+    description: "Remove dormant build caches, unleased DinD layers, dangling images & BuildKit cache",
+  },
+  {
+    value: "build_cache",
+    label: "Build Caches Only",
+    description: "Remove dormant runway-cache-* volumes & local build cache directories",
+  },
+  {
+    value: "dind_cache",
+    label: "DinD Layer Caches",
+    description: "Remove unleased runway-dind-cache-* Docker-in-Docker storage volumes",
+  },
+  {
+    value: "docker_unused",
+    label: "Unused Docker Images & BuildKit",
+    description: "Prune dangling images and Docker BuildKit cache without wiping runner caches",
+  },
+] as const
 
 function MetricCard({
   title,
@@ -169,6 +196,8 @@ function AgentDetailPage() {
 
   const [issued, setIssued] = useState<RegisterAgentResponse | null>(null)
   const [deleteOpen, setDeleteOpen] = useState(false)
+  const [pruneOpen, setPruneOpen] = useState(false)
+  const [pruneScope, setPruneScope] = useState<string>("all")
 
   const detailQuery = useQuery({
     ...agentDetailQueryOptions(agentId, windowRange),
@@ -253,6 +282,19 @@ function AgentDetailPage() {
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Token rotation failed")
+    },
+  })
+
+  const pruneCacheMutation = useMutation({
+    mutationFn: (scope: string) => api.pruneAgentCache(agentId, scope),
+    onSuccess: (res) => {
+      toast.success(`Cache prune queued (${res.command.scope}) — will run on next heartbeat`)
+      setPruneOpen(false)
+      void queryClient.invalidateQueries({ queryKey: ["agents"] })
+      void queryClient.invalidateQueries({ queryKey: ["agents", agentId] })
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to queue cache prune")
     },
   })
 
@@ -428,6 +470,11 @@ function AgentDetailPage() {
                 sandbox: {agent.sandbox_runtime}
               </Badge>
             )}
+            {agent.pending_command?.id && (
+              <Badge variant="secondary" className="font-mono text-[10px]">
+                pruning cache ({agent.pending_command.scope ?? "all"})…
+              </Badge>
+            )}
           </div>
           <p className="text-xs text-muted-foreground font-mono">
             {agent.hostname || agent.token_prefix} · {agent.os}/{agent.arch} · v
@@ -493,6 +540,16 @@ function AgentDetailPage() {
             type="button"
             variant="outline"
             size="sm"
+            disabled={agent.status === "offline" || pruneCacheMutation.isPending}
+            onClick={() => setPruneOpen(true)}
+          >
+            <HugeiconsIcon icon={CleaningBucketIcon} strokeWidth={2} />
+            <span>{agent.pending_command?.id ? "Prune Queued" : "Prune Cache"}</span>
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
             disabled={rotateMutation.isPending}
             onClick={() => rotateMutation.mutate()}
           >
@@ -547,8 +604,9 @@ function AgentDetailPage() {
             </CardTitle>
           </CardHeader>
           <CardContent className="text-[11px] text-muted-foreground">
-            {Number(m.disk_free_gb ?? 0).toFixed(1)} GB free · Cache {m.cache_size_mb ?? 0} MB (
-            {m.cache_hit_count ?? 0} hits)
+            {Number(m.disk_free_gb ?? 0).toFixed(1)} GB free · Cache{" "}
+            {Number(m.cache_size_mb ?? 0).toLocaleString()} MB ({m.cache_hit_count ?? 0}/
+            {(m.cache_hit_count ?? 0) + (m.cache_miss_count ?? 0)} hits)
           </CardContent>
         </Card>
 
@@ -567,7 +625,7 @@ function AgentDetailPage() {
       </div>
 
       {/* TanStack Telemetry Charts */}
-      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
         <MetricCard
           title="CPU Usage"
           unit="%"
@@ -596,7 +654,75 @@ function AgentDetailPage() {
           points={history}
           metricKey="load_avg_1"
         />
+        <MetricCard
+          title="Cache Storage"
+          unit=" MB"
+          color="var(--chart-5)"
+          points={history}
+          metricKey="cache_size_mb"
+        />
+        <MetricCard
+          title="Cache Hit Rate"
+          unit="%"
+          color="#0ea5e9"
+          points={history}
+          metricKey="cache_hit_rate"
+        />
       </div>
+
+      {/* Cache & Docker Storage Breakdown */}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between gap-3">
+          <div>
+            <CardTitle>Cache &amp; Docker Storage</CardTitle>
+            <CardDescription>
+              Persistent build caches, isolated DinD layers, image footprint, and reclaim controls.
+            </CardDescription>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={agent.status === "offline" || pruneCacheMutation.isPending}
+            onClick={() => setPruneOpen(true)}
+          >
+            <HugeiconsIcon icon={CleaningBucketIcon} strokeWidth={2} />
+            <span>{agent.pending_command?.id ? "Prune Queued" : "Prune Cache"}</span>
+          </Button>
+        </CardHeader>
+        <CardContent className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+          <div>
+            <span className="text-muted-foreground block">Build / DinD Cache</span>
+            <span className="font-mono">
+              {Number(m.build_cache_size_mb ?? 0).toLocaleString()} MB /{" "}
+              {Number(m.dind_cache_size_mb ?? 0).toLocaleString()} MB
+            </span>
+          </div>
+          <div>
+            <span className="text-muted-foreground block">Docker Images &amp; BuildKit</span>
+            <span className="font-mono">
+              {Number(m.docker_images_mb ?? 0).toLocaleString()} MB ({m.docker_images_count ?? 0}{" "}
+              imgs) · {Number(m.docker_build_cache_mb ?? 0).toLocaleString()} MB BK
+            </span>
+          </div>
+          <div>
+            <span className="text-muted-foreground block">Cache Hit Rate &amp; Volumes</span>
+            <span className="font-mono">
+              {Number(m.cache_hit_rate ?? 0).toFixed(1)}% ({m.cache_hit_count ?? 0}H /{" "}
+              {m.cache_miss_count ?? 0}M) · {m.cache_volume_count ?? 0} vols ·{" "}
+              {m.docker_containers_running ?? 0} running
+            </span>
+          </div>
+          <div>
+            <span className="text-muted-foreground block">Last Cache Prune</span>
+            <span className="font-mono">
+              {m.last_cache_prune_at
+                ? `${new Date(m.last_cache_prune_at).toLocaleString()} (${m.last_cache_prune_freed_mb ?? 0} MB freed)`
+                : "Never"}
+            </span>
+          </div>
+        </CardContent>
+      </Card>
 
       {/* Host Info */}
       <Card>
@@ -760,6 +886,51 @@ function AgentDetailPage() {
           <DialogFooter>
             <Button type="button" onClick={() => setIssued(null)}>
               Done
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={pruneOpen} onOpenChange={setPruneOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Prune Cache on {agent.name}</DialogTitle>
+            <DialogDescription>
+              Queue a cache cleanup command executed on the agent’s next heartbeat. Actively leased
+              volumes in running jobs are skipped safely.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 text-xs">
+            <Field>
+              <FieldLabel htmlFor="agent-prune-scope">Cleanup Scope</FieldLabel>
+              <Select value={pruneScope} onValueChange={(v) => setPruneScope(v || "all")}>
+                <SelectTrigger id="agent-prune-scope" className="h-8 w-full text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {PRUNE_SCOPE_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+            <p className="border border-border bg-muted/40 px-2.5 py-2 text-[11px] text-muted-foreground">
+              {PRUNE_SCOPE_OPTIONS.find((o) => o.value === pruneScope)?.description}
+            </p>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setPruneOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={pruneCacheMutation.isPending}
+              onClick={() => pruneCacheMutation.mutate(pruneScope)}
+            >
+              {pruneCacheMutation.isPending ? "Queuing..." : "Queue Cache Prune"}
             </Button>
           </DialogFooter>
         </DialogContent>

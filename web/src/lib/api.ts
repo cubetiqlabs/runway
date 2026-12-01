@@ -1,11 +1,13 @@
 import { appStore, setCsrfTokenState } from "./store"
 import type {
   Agent,
+  AgentCachePruneCommand,
   AgentDetail,
   AgentMetricPoint,
   AgentTask,
   AuditLog,
   DashboardOverview,
+  EventPruneResult,
   EventRecord,
   EventSummary,
   GitHubAppSettingsStatus,
@@ -200,6 +202,17 @@ export const api = {
     request<EventSummary>(`/api/v1/events/summary?window=${encodeURIComponent(window)}`, {
       signal,
     }),
+  pruneEvents: (payload: {
+    older_than_days?: number
+    older_than_hours?: number
+    before?: string
+    category?: string
+    severity?: string
+  }) =>
+    request<EventPruneResult>("/api/v1/events/prune", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   settingsStatus: (signal?: AbortSignal) =>
     request<GitHubAppSettingsStatus>("/api/v1/settings/github-app", { signal }),
 
@@ -231,6 +244,11 @@ export const api = {
     }),
   drainAgent: (id: string) => request<Agent>(`/api/v1/agents/${id}/drain`, { method: "POST" }),
   resumeAgent: (id: string) => request<Agent>(`/api/v1/agents/${id}/resume`, { method: "POST" }),
+  pruneAgentCache: (id: string, scope: string) =>
+    request<{ agent: Agent; command: AgentCachePruneCommand }>(`/api/v1/agents/${id}/prune-cache`, {
+      method: "POST",
+      body: JSON.stringify({ scope }),
+    }),
   rotateAgentToken: (id: string) =>
     request<RegisterAgentResponse>(`/api/v1/agents/${id}/rotate-token`, { method: "POST" }),
   deleteAgent: (id: string) =>

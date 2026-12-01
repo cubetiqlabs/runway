@@ -275,11 +275,28 @@ export interface AgentMetricsSnapshot {
   cache_hit_count: number
   cache_miss_count: number
   cache_size_mb: number
+  build_cache_size_mb?: number
+  dind_cache_size_mb?: number
+  docker_images_mb?: number
+  docker_build_cache_mb?: number
+  cache_volume_count?: number
+  docker_images_count?: number
+  docker_containers_running?: number
+  cache_hit_rate?: number
+  last_cache_prune_at?: string | null
+  last_cache_prune_freed_mb?: number
   tasks_completed: number
   tasks_failed: number
   tasks_cancelled: number
   avg_task_duration_ms: number
   collected_at: string
+}
+
+export interface AgentCachePruneCommand {
+  id: string
+  scope: "all" | "build_cache" | "dind_cache" | "docker_unused" | string
+  requested_by?: string
+  requested_at: string
 }
 
 export interface AgentTaskStats {
@@ -304,6 +321,11 @@ export interface AgentMetricPoint {
   load_avg_1: number
   cache_hit_count: number
   cache_miss_count: number
+  cache_size_mb?: number
+  build_cache_size_mb?: number
+  dind_cache_size_mb?: number
+  docker_images_mb?: number
+  cache_hit_rate?: number
 }
 
 export interface AgentTask {
@@ -354,6 +376,7 @@ export interface Agent {
   active_jobs: number
   status: AgentStatus
   metrics?: Partial<AgentMetricsSnapshot>
+  pending_command?: Partial<AgentCachePruneCommand> | null
   last_heartbeat_at?: string | null
   created_at: string
   updated_at: string
@@ -393,10 +416,25 @@ export interface EventRecord {
   schema_version: number
 }
 
+export interface EventVolumeBucket {
+  timestamp: string
+  total: number
+  by_category: Record<string, number>
+}
+
 export interface EventSummary {
   driver: string
   total_events: number
   by_category: Record<string, number>
   by_severity: Record<string, number>
+  bucket_seconds?: number
+  timeline?: EventVolumeBucket[]
   ingestion: EventIngestionStats
+}
+
+export interface EventPruneResult {
+  deleted: number
+  before: string
+  category?: string
+  severity?: string
 }

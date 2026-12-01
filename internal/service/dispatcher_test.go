@@ -380,6 +380,12 @@ func (m *memAgentRepo) CountAvailableSlotsForPool(context.Context, domain.Runner
 func (m *memAgentRepo) FailTasksForOfflineAgents(context.Context) ([]domain.AgentTask, error) {
 	return nil, nil
 }
+func (m *memAgentRepo) SetPendingCommand(context.Context, uuid.UUID, json.RawMessage) error {
+	return nil
+}
+func (m *memAgentRepo) ClearPendingCommand(context.Context, uuid.UUID) error {
+	return nil
+}
 
 type noopAuditRepo struct{}
 

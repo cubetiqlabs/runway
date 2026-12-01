@@ -237,9 +237,12 @@ func TestAgentDrainAndResumeViaHeartbeat(t *testing.T) {
 		t.Fatal("expected agent draining=false when server returns online")
 	}
 
-	snap := ag.metrics.Collect("auto", true, 1, 0, 2, 0, 0, 1200)
+	snap := ag.metrics.Collect("auto", true, 3, 1, CacheUsageReport{BuildCacheMB: 128, DinDCacheMB: 256, CacheVolumeCount: 2}, nil, 0, 2, 0, 0, 1200)
 	if snap.CollectedAt.IsZero() || snap.MemoryTotalMB <= 0 || snap.DiskTotalGB <= 0 {
 		t.Fatalf("expected real host metrics collected, got %+v", snap)
+	}
+	if snap.CacheHitRate != 75 || snap.BuildCacheSizeMB < 128 || snap.DinDCacheSizeMB != 256 {
+		t.Fatalf("expected cache usage & hit rate populated, got %+v", snap)
 	}
 }
 

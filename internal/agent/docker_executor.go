@@ -15,6 +15,10 @@ import (
 type DockerExecutor struct {
 	prov         *orchestrator.DockerProvisioner
 	cacheEnabled bool
+
+	usageMu       sync.Mutex
+	cachedUsage   CacheUsageReport
+	cachedUsageAt time.Time
 }
 
 func NewDockerExecutor(dockerHost string, opts orchestrator.DockerOptions) *DockerExecutor {
@@ -30,6 +34,54 @@ func (e *DockerExecutor) Ping(ctx context.Context) error {
 
 func (e *DockerExecutor) CacheStats() (hits, misses int64) {
 	return e.prov.CacheStats()
+}
+
+func (e *DockerExecutor) InspectCache(ctx context.Context) CacheUsageReport {
+	e.usageMu.Lock()
+	if !e.cachedUsageAt.IsZero() && time.Since(e.cachedUsageAt) < 60*time.Second {
+		cached := e.cachedUsage
+		e.usageMu.Unlock()
+		return cached
+	}
+	e.usageMu.Unlock()
+
+	usage, err := e.prov.InspectCacheUsage(ctx)
+	if err != nil {
+		e.usageMu.Lock()
+		cached := e.cachedUsage
+		e.usageMu.Unlock()
+		return cached
+	}
+	rep := CacheUsageReport{
+		BuildCacheMB:       usage.BuildCacheMB,
+		DinDCacheMB:        usage.DinDCacheMB,
+		DockerImagesMB:     usage.DockerImagesMB,
+		DockerBuildCacheMB: usage.DockerBuildCacheMB,
+		CacheVolumeCount:   usage.CacheVolumeCount,
+		ImagesCount:        usage.ImagesCount,
+		ContainersRunning:  usage.ContainersRunning,
+	}
+	e.usageMu.Lock()
+	e.cachedUsage = rep
+	e.cachedUsageAt = time.Now()
+	e.usageMu.Unlock()
+	return rep
+}
+
+func (e *DockerExecutor) PruneCache(ctx context.Context, scope string) (CachePruneReport, error) {
+	res, err := e.prov.PruneCache(ctx, scope)
+	e.usageMu.Lock()
+	e.cachedUsageAt = time.Time{}
+	e.usageMu.Unlock()
+	if err != nil {
+		return CachePruneReport{Scope: scope}, err
+	}
+	return CachePruneReport{
+		Scope:          res.Scope,
+		FreedMB:        res.FreedMB,
+		VolumesRemoved: res.VolumesRemoved,
+		ImagesRemoved:  res.ImagesRemoved,
+	}, nil
 }
 
 func (e *DockerExecutor) PrewarmImages(ctx context.Context, images []string) {

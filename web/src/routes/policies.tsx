@@ -97,6 +97,24 @@ function splitPatterns(raw: string): string[] {
     .filter(Boolean)
 }
 
+function policyToFormValues(p: ModerationPolicy | null): PolicyFormValues {
+  if (!p) return EMPTY_POLICY
+  return {
+    id: p.id,
+    name: p.name ?? "",
+    description: p.description ?? "",
+    priority: String(p.priority ?? 100),
+    action: p.action ?? "allow",
+    enabled: p.enabled ?? true,
+    repoPatterns: Array.isArray(p.repo_patterns) ? p.repo_patterns.join(", ") : "",
+    branchPatterns: Array.isArray(p.branch_patterns) ? p.branch_patterns.join(", ") : "",
+    actorPatterns: Array.isArray(p.actor_patterns) ? p.actor_patterns.join(", ") : "",
+    labelPatterns: Array.isArray(p.label_patterns) ? p.label_patterns.join(", ") : "",
+    block_fork_prs: p.block_fork_prs ?? false,
+    max_concurrent_per_repo: p.max_concurrent_per_repo ? String(p.max_concurrent_per_repo) : "",
+  }
+}
+
 function PoliciesPage() {
   const queryClient = useQueryClient()
 
@@ -109,7 +127,8 @@ function PoliciesPage() {
   const [sortDir, setSortDir] = useState<SortDirection>("asc")
 
   const [dialogOpen, setDialogOpen] = useState(false)
-  const [editingId, setEditingId] = useState("")
+  const [editingPolicy, setEditingPolicy] = useState<ModerationPolicy | null>(null)
+  const [formSession, setFormSession] = useState(0)
   const [deleteTarget, setDeleteTarget] = useState<ModerationPolicy | null>(null)
 
   const [simOpen, setSimOpen] = useState(false)
@@ -152,6 +171,7 @@ function PoliciesPage() {
     onSuccess: (_res, vars) => {
       toast.success(vars.id ? "Policy updated" : "Policy created")
       setDialogOpen(false)
+      setEditingPolicy(null)
       void queryClient.invalidateQueries({ queryKey: ["policies"] })
     },
     onError: (err) => {
@@ -198,32 +218,6 @@ function PoliciesPage() {
     },
   })
 
-  const policyForm = useForm({
-    defaultValues: EMPTY_POLICY,
-    validators: {
-      onSubmit: policyFormSchema,
-    },
-    onSubmit: async ({ value }) => {
-      const maxConc = value.max_concurrent_per_repo.trim()
-        ? Number(value.max_concurrent_per_repo.trim())
-        : null
-      const payload: Partial<ModerationPolicy> = {
-        name: value.name.trim(),
-        description: value.description.trim(),
-        priority: Number(value.priority) || 100,
-        action: value.action as PolicyAction,
-        enabled: value.enabled,
-        repo_patterns: splitPatterns(value.repoPatterns),
-        branch_patterns: splitPatterns(value.branchPatterns),
-        actor_patterns: splitPatterns(value.actorPatterns),
-        label_patterns: splitPatterns(value.labelPatterns),
-        block_fork_prs: value.block_fork_prs,
-        max_concurrent_per_repo: maxConc,
-      }
-      await saveMutation.mutateAsync({ id: value.id || undefined, payload })
-    },
-  })
-
   const simForm = useForm({
     defaultValues: {
       repo_full_name: "cubetiq/api",
@@ -247,27 +241,14 @@ function PoliciesPage() {
   })
 
   const openCreate = () => {
-    setEditingId("")
-    policyForm.reset(EMPTY_POLICY)
+    setEditingPolicy(null)
+    setFormSession((n) => n + 1)
     setDialogOpen(true)
   }
 
   const openEdit = (p: ModerationPolicy) => {
-    setEditingId(p.id)
-    policyForm.reset({
-      id: p.id,
-      name: p.name,
-      description: p.description,
-      priority: String(p.priority),
-      action: p.action,
-      enabled: p.enabled,
-      repoPatterns: p.repo_patterns.join(", "),
-      branchPatterns: p.branch_patterns.join(", "),
-      actorPatterns: p.actor_patterns.join(", "),
-      labelPatterns: p.label_patterns.join(", "),
-      block_fork_prs: p.block_fork_prs,
-      max_concurrent_per_repo: p.max_concurrent_per_repo ? String(p.max_concurrent_per_repo) : "",
-    })
+    setEditingPolicy(p)
+    setFormSession((n) => n + 1)
     setDialogOpen(true)
   }
 
@@ -465,189 +446,53 @@ function PoliciesPage() {
       />
 
       {/* Policy Editor Dialog */}
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+      <Dialog
+        open={dialogOpen}
+        onOpenChange={(open) => {
+          setDialogOpen(open)
+          if (!open) setEditingPolicy(null)
+        }}
+      >
         <DialogContent className="sm:max-w-lg max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>{editingId ? "Edit Policy" : "Create Moderation Policy"}</DialogTitle>
+            <DialogTitle>{editingPolicy ? "Edit Policy" : "Create Moderation Policy"}</DialogTitle>
             <DialogDescription>
               Lower priority numbers evaluate first. First matching policy determines job fate.
             </DialogDescription>
           </DialogHeader>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              e.stopPropagation()
-              void policyForm.handleSubmit()
-            }}
-            className="space-y-3"
-          >
-            <div className="grid gap-3 sm:grid-cols-3">
-              <policyForm.Field name="name">
-                {(field) => {
-                  const invalid =
-                    (field.state.meta.isTouched || policyForm.state.submissionAttempts > 0) &&
-                    !field.state.meta.isValid
-                  return (
-                    <Field data-invalid={invalid} className="sm:col-span-2">
-                      <FieldLabel htmlFor="pol-name">Policy Name</FieldLabel>
-                      <Input
-                        id="pol-name"
-                        required
-                        aria-invalid={invalid ? "true" : "false"}
-                        aria-describedby={invalid ? "pol-name-err" : undefined}
-                        value={field.state.value}
-                        onBlur={field.handleBlur}
-                        onChange={(e) => field.handleChange(e.target.value)}
-                      />
-                      {invalid && <FieldError id="pol-name-err" errors={field.state.meta.errors} />}
-                    </Field>
-                  )
-                }}
-              </policyForm.Field>
-              <policyForm.Field name="priority">
-                {(field) => (
-                  <Field>
-                    <FieldLabel htmlFor="pol-priority">Priority</FieldLabel>
-                    <Input
-                      id="pol-priority"
-                      inputMode="numeric"
-                      value={field.state.value}
-                      onChange={(e) => field.handleChange(e.target.value)}
-                    />
-                  </Field>
-                )}
-              </policyForm.Field>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <policyForm.Field name="action">
-                {(field) => (
-                  <Field>
-                    <FieldLabel htmlFor="pol-action">Action</FieldLabel>
-                    <SearchableCombobox
-                      id="pol-action"
-                      ariaLabel="Policy Action"
-                      options={ACTION_OPTIONS}
-                      value={field.state.value}
-                      onValueChange={(v) => field.handleChange((v as PolicyAction) || "allow")}
-                    />
-                  </Field>
-                )}
-              </policyForm.Field>
-              <policyForm.Field name="max_concurrent_per_repo">
-                {(field) => (
-                  <Field>
-                    <FieldLabel htmlFor="pol-cap">Max Concurrent / Repo</FieldLabel>
-                    <Input
-                      id="pol-cap"
-                      inputMode="numeric"
-                      placeholder="Unlimited"
-                      value={field.state.value}
-                      onChange={(e) => field.handleChange(e.target.value)}
-                    />
-                  </Field>
-                )}
-              </policyForm.Field>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <policyForm.Field name="repoPatterns">
-                {(field) => (
-                  <Field>
-                    <FieldLabel htmlFor="pol-repos">Repo Patterns (glob)</FieldLabel>
-                    <Input
-                      id="pol-repos"
-                      value={field.state.value}
-                      onChange={(e) => field.handleChange(e.target.value)}
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                    />
-                  </Field>
-                )}
-              </policyForm.Field>
-              <policyForm.Field name="branchPatterns">
-                {(field) => (
-                  <Field>
-                    <FieldLabel htmlFor="pol-branches">Branch Patterns</FieldLabel>
-                    <Input
-                      id="pol-branches"
-                      value={field.state.value}
-                      onChange={(e) => field.handleChange(e.target.value)}
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                    />
-                  </Field>
-                )}
-              </policyForm.Field>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <policyForm.Field name="actorPatterns">
-                {(field) => (
-                  <Field>
-                    <FieldLabel htmlFor="pol-actors">Actor Patterns</FieldLabel>
-                    <Input
-                      id="pol-actors"
-                      value={field.state.value}
-                      onChange={(e) => field.handleChange(e.target.value)}
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                    />
-                  </Field>
-                )}
-              </policyForm.Field>
-              <policyForm.Field name="labelPatterns">
-                {(field) => (
-                  <Field>
-                    <FieldLabel htmlFor="pol-labels">Label Patterns</FieldLabel>
-                    <Input
-                      id="pol-labels"
-                      value={field.state.value}
-                      onChange={(e) => field.handleChange(e.target.value)}
-                      placeholder="Optional"
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                    />
-                  </Field>
-                )}
-              </policyForm.Field>
-            </div>
-
-            <policyForm.Field name="block_fork_prs">
-              {(field) => (
-                <div className="flex items-center justify-between border border-border p-3">
-                  <div>
-                    <FieldLabel htmlFor="pol-fork">Block Fork Pull Requests</FieldLabel>
-                    <p className="text-[11px] text-muted-foreground">
-                      Deny jobs triggered from external repository forks before provisioning.
-                    </p>
-                  </div>
-                  <Switch
-                    id="pol-fork"
-                    checked={field.state.value}
-                    onCheckedChange={(checked) => field.handleChange(checked)}
-                  />
-                </div>
-              )}
-            </policyForm.Field>
-
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setDialogOpen(false)}>
-                Cancel
-              </Button>
-              <policyForm.Subscribe selector={(state) => state.isSubmitting}>
-                {(isSubmitting) => (
-                  <Button type="submit" disabled={isSubmitting || saveMutation.isPending}>
-                    {isSubmitting || saveMutation.isPending ? "Saving..." : "Save Policy"}
-                  </Button>
-                )}
-              </policyForm.Subscribe>
-            </DialogFooter>
-          </form>
+          {dialogOpen && (
+            <PolicyFormBody
+              key={`${editingPolicy?.id ?? "new"}-${formSession}`}
+              initialValues={policyToFormValues(editingPolicy)}
+              isSaving={saveMutation.isPending}
+              onCancel={() => {
+                setDialogOpen(false)
+                setEditingPolicy(null)
+              }}
+              onSubmit={async (value) => {
+                const maxConc = value.max_concurrent_per_repo.trim()
+                  ? Number(value.max_concurrent_per_repo.trim())
+                  : null
+                const payload: Partial<ModerationPolicy> = {
+                  name: value.name.trim(),
+                  description: value.description.trim(),
+                  priority: Number(value.priority) || 100,
+                  action: value.action as PolicyAction,
+                  enabled: value.enabled,
+                  repo_patterns: splitPatterns(value.repoPatterns),
+                  branch_patterns: splitPatterns(value.branchPatterns),
+                  actor_patterns: splitPatterns(value.actorPatterns),
+                  label_patterns: splitPatterns(value.labelPatterns),
+                  block_fork_prs: value.block_fork_prs,
+                  max_concurrent_per_repo: maxConc,
+                }
+                await saveMutation.mutateAsync({
+                  id: editingPolicy?.id || value.id || undefined,
+                  payload,
+                })
+              }}
+            />
+          )}
         </DialogContent>
       </Dialog>
 
@@ -792,5 +637,236 @@ function PoliciesPage() {
         </AlertDialogContent>
       </AlertDialog>
     </div>
+  )
+}
+
+function PolicyFormBody({
+  initialValues,
+  isSaving,
+  onCancel,
+  onSubmit,
+}: {
+  initialValues: PolicyFormValues
+  isSaving: boolean
+  onCancel: () => void
+  onSubmit: (value: PolicyFormValues) => Promise<void>
+}) {
+  const policyForm = useForm({
+    defaultValues: initialValues,
+    validators: {
+      onSubmit: policyFormSchema,
+    },
+    onSubmit: async ({ value }) => {
+      await onSubmit(value)
+    },
+  })
+
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        void policyForm.handleSubmit()
+      }}
+      className="space-y-3"
+    >
+      <div className="grid gap-3 sm:grid-cols-3">
+        <policyForm.Field name="name">
+          {(field) => {
+            const invalid =
+              (field.state.meta.isTouched || policyForm.state.submissionAttempts > 0) &&
+              !field.state.meta.isValid
+            return (
+              <Field data-invalid={invalid} className="sm:col-span-2">
+                <FieldLabel htmlFor="pol-name">Policy Name</FieldLabel>
+                <Input
+                  id="pol-name"
+                  required
+                  aria-invalid={invalid ? "true" : "false"}
+                  aria-describedby={invalid ? "pol-name-err" : undefined}
+                  value={field.state.value}
+                  onBlur={field.handleBlur}
+                  onChange={(e) => field.handleChange(e.target.value)}
+                />
+                {invalid && <FieldError id="pol-name-err" errors={field.state.meta.errors} />}
+              </Field>
+            )
+          }}
+        </policyForm.Field>
+        <policyForm.Field name="priority">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="pol-priority">Priority</FieldLabel>
+              <Input
+                id="pol-priority"
+                inputMode="numeric"
+                value={field.state.value}
+                onChange={(e) => field.handleChange(e.target.value)}
+              />
+            </Field>
+          )}
+        </policyForm.Field>
+      </div>
+
+      <policyForm.Field name="description">
+        {(field) => (
+          <Field>
+            <FieldLabel htmlFor="pol-desc">Description</FieldLabel>
+            <Input
+              id="pol-desc"
+              value={field.state.value}
+              onBlur={field.handleBlur}
+              onChange={(e) => field.handleChange(e.target.value)}
+              placeholder="Optional rule summary"
+            />
+          </Field>
+        )}
+      </policyForm.Field>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <policyForm.Field name="action">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="pol-action">Action</FieldLabel>
+              <SearchableCombobox
+                id="pol-action"
+                ariaLabel="Policy Action"
+                options={ACTION_OPTIONS}
+                value={field.state.value}
+                onValueChange={(v) => field.handleChange((v as PolicyAction) || "allow")}
+              />
+            </Field>
+          )}
+        </policyForm.Field>
+        <policyForm.Field name="max_concurrent_per_repo">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="pol-cap">Max Concurrent / Repo</FieldLabel>
+              <Input
+                id="pol-cap"
+                inputMode="numeric"
+                placeholder="Unlimited"
+                value={field.state.value}
+                onChange={(e) => field.handleChange(e.target.value)}
+              />
+            </Field>
+          )}
+        </policyForm.Field>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <policyForm.Field name="repoPatterns">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="pol-repos">Repo Patterns (glob)</FieldLabel>
+              <Input
+                id="pol-repos"
+                value={field.state.value}
+                onChange={(e) => field.handleChange(e.target.value)}
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+              />
+            </Field>
+          )}
+        </policyForm.Field>
+        <policyForm.Field name="branchPatterns">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="pol-branches">Branch Patterns</FieldLabel>
+              <Input
+                id="pol-branches"
+                value={field.state.value}
+                onChange={(e) => field.handleChange(e.target.value)}
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+              />
+            </Field>
+          )}
+        </policyForm.Field>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <policyForm.Field name="actorPatterns">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="pol-actors">Actor Patterns</FieldLabel>
+              <Input
+                id="pol-actors"
+                value={field.state.value}
+                onChange={(e) => field.handleChange(e.target.value)}
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+              />
+            </Field>
+          )}
+        </policyForm.Field>
+        <policyForm.Field name="labelPatterns">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="pol-labels">Label Patterns</FieldLabel>
+              <Input
+                id="pol-labels"
+                value={field.state.value}
+                onChange={(e) => field.handleChange(e.target.value)}
+                placeholder="Optional"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+              />
+            </Field>
+          )}
+        </policyForm.Field>
+      </div>
+
+      <div className="grid gap-2 sm:grid-cols-2">
+        <policyForm.Field name="block_fork_prs">
+          {(field) => (
+            <div className="flex items-center justify-between border border-border p-3">
+              <div>
+                <FieldLabel htmlFor="pol-fork">Block Fork PRs</FieldLabel>
+                <p className="text-[11px] text-muted-foreground">Deny jobs from external forks.</p>
+              </div>
+              <Switch
+                id="pol-fork"
+                checked={field.state.value}
+                onCheckedChange={(checked) => field.handleChange(checked)}
+              />
+            </div>
+          )}
+        </policyForm.Field>
+
+        <policyForm.Field name="enabled">
+          {(field) => (
+            <div className="flex items-center justify-between border border-border p-3">
+              <div>
+                <FieldLabel htmlFor="pol-enabled">Policy Enabled</FieldLabel>
+                <p className="text-[11px] text-muted-foreground">Evaluate during moderation.</p>
+              </div>
+              <Switch
+                id="pol-enabled"
+                checked={field.state.value}
+                onCheckedChange={(checked) => field.handleChange(checked)}
+              />
+            </div>
+          )}
+        </policyForm.Field>
+      </div>
+
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={onCancel}>
+          Cancel
+        </Button>
+        <policyForm.Subscribe selector={(state) => state.isSubmitting}>
+          {(isSubmitting) => (
+            <Button type="submit" disabled={isSubmitting || isSaving}>
+              {isSubmitting || isSaving ? "Saving..." : "Save Policy"}
+            </Button>
+          )}
+        </policyForm.Subscribe>
+      </DialogFooter>
+    </form>
   )
 }

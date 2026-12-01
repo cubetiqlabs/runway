@@ -141,6 +141,7 @@ func NewServer(deps ServerDeps) (*fiber.App, error) {
 	agentGroup.Post("/claim", agentHandler.ClaimTask)
 	agentGroup.Post("/tasks/:id/complete", agentHandler.CompleteTask)
 	agentGroup.Post("/tasks/:id/logs", agentHandler.IngestTaskLogs)
+	agentGroup.Post("/cache-pruned", agentHandler.ReportCachePruned)
 
 	// Protected API group
 	protected := api.Group("", authMiddleware(deps.AuthSvc))
@@ -185,6 +186,7 @@ func NewServer(deps ServerDeps) (*fiber.App, error) {
 	protected.Get("/audit-logs", modHandler.ListAuditLogs)
 	protected.Get("/events", modHandler.ListEvents)
 	protected.Get("/events/summary", modHandler.EventSummary)
+	protected.Post("/events/prune", adminOnly, modHandler.PruneEvents)
 	protected.Get("/settings/github-app", modHandler.SettingsStatus)
 
 	protected.Get("/agents", agentHandler.ListAgents)
@@ -194,6 +196,7 @@ func NewServer(deps ServerDeps) (*fiber.App, error) {
 	protected.Get("/agents/:id/tasks", agentHandler.ListAgentTasks)
 	protected.Post("/agents/:id/drain", canOperate, agentHandler.DrainAgent)
 	protected.Post("/agents/:id/resume", canOperate, agentHandler.ResumeAgent)
+	protected.Post("/agents/:id/prune-cache", canOperate, agentHandler.PruneAgentCache)
 	protected.Post("/agents/:id/rotate-token", canOperate, agentHandler.RotateToken)
 	protected.Delete("/agents/:id", adminOnly, agentHandler.DeleteAgent)
 

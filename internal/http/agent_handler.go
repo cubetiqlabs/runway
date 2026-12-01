@@ -141,6 +141,44 @@ func (h *AgentHandler) DrainAgent(c fiber.Ctx) error {
 	return c.JSON(agent)
 }
 
+func (h *AgentHandler) PruneAgentCache(c fiber.Ctx) error {
+	id, err := parseUUIDParam(c, "id")
+	if err != nil {
+		return err
+	}
+	var req struct {
+		Scope string `json:"scope"`
+	}
+	if len(c.Body()) > 0 {
+		if err := c.Bind().Body(&req); err != nil {
+			return sendError(c, fiber.StatusBadRequest, "bad_request", "invalid cache prune payload")
+		}
+	}
+	agent, cmd, err := h.agentSvc.RequestCachePrune(c.Context(), id, req.Scope, currentUser(c), c.IP())
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{
+		"agent":   agent,
+		"command": cmd,
+	})
+}
+
+func (h *AgentHandler) ReportCachePruned(c fiber.Ctx) error {
+	agent := currentAgent(c)
+	if agent == nil {
+		return domain.ErrUnauthorized
+	}
+	var req domain.AgentCachePruneResult
+	if err := c.Bind().Body(&req); err != nil {
+		return sendError(c, fiber.StatusBadRequest, "bad_request", "invalid cache prune result payload")
+	}
+	if err := h.agentSvc.ReportCachePruned(c.Context(), agent, req); err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"ok": true})
+}
+
 func (h *AgentHandler) RotateToken(c fiber.Ctx) error {
 	id, err := parseUUIDParam(c, "id")
 	if err != nil {

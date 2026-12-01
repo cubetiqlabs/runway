@@ -44,14 +44,21 @@ export function SearchableCombobox({
   showClear = false,
   className,
 }: SearchableComboboxProps) {
+  const resolvedOptions = useMemo(() => {
+    if (!value || options.some((opt) => opt.value === value)) {
+      return options
+    }
+    return [...options, { value, label: value }]
+  }, [options, value])
+
   const selected = useMemo(
-    () => options.find((opt) => opt.value === value) ?? null,
-    [options, value]
+    () => resolvedOptions.find((opt) => opt.value === value) ?? null,
+    [resolvedOptions, value]
   )
 
   return (
     <Combobox<ComboboxOption>
-      items={options}
+      items={resolvedOptions}
       value={selected}
       onValueChange={(next) => {
         if (next) {

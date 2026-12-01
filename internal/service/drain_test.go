@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -134,6 +135,24 @@ func (r *drainAgentRepo) CountAvailableSlotsForPool(context.Context, domain.Runn
 func (r *drainAgentRepo) FailTasksForOfflineAgents(context.Context) ([]domain.AgentTask, error) {
 	return nil, nil
 }
+func (r *drainAgentRepo) SetPendingCommand(_ context.Context, agentID uuid.UUID, cmd json.RawMessage) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ag, ok := r.agents[agentID]; ok {
+		ag.PendingCommand = append([]byte(nil), cmd...)
+		return nil
+	}
+	return domain.ErrNotFound
+}
+func (r *drainAgentRepo) ClearPendingCommand(_ context.Context, agentID uuid.UUID) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ag, ok := r.agents[agentID]; ok {
+		ag.PendingCommand = json.RawMessage(`{}`)
+		return nil
+	}
+	return domain.ErrNotFound
+}
 
 func TestRunnerAndAgentDrainLifecycle(t *testing.T) {
 	ctx := context.Background()
@@ -206,5 +225,61 @@ func TestRunnerAndAgentDrainLifecycle(t *testing.T) {
 	finalAg, _ := agentRepo.GetByID(ctx, busyAgentID)
 	if finalAg.Status != domain.AgentDrained {
 		t.Fatalf("expected draining agent to become drained after final task completion, got %s", finalAg.Status)
+	}
+}
+
+func TestAgentCachePruneLifecycle(t *testing.T) {
+	ctx := context.Background()
+	agentRepo := newDrainAgentRepo()
+	agentSvc := NewAgentService(zap.NewNop(), agentRepo, nil, nil, noopAuditRepo{}, nil, nil)
+
+	now := time.Now().UTC()
+	agID := uuid.New()
+	agentRepo.agents[agID] = &domain.Agent{
+		ID:              agID,
+		Name:            "ag-prune",
+		Status:          domain.AgentOnline,
+		LastHeartbeatAt: &now,
+	}
+
+	updated, cmd, err := agentSvc.RequestCachePrune(ctx, agID, "build_cache", &domain.User{ID: uuid.New(), Email: "admin@runway.dev", Role: domain.RoleAdmin}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("RequestCachePrune failed: %v", err)
+	}
+	if cmd == nil || cmd.Scope != "build_cache" || len(updated.PendingCommand) == 0 {
+		t.Fatalf("expected pending command recorded, got cmd=%+v pending=%s", cmd, string(updated.PendingCommand))
+	}
+
+	hbRes, err := agentSvc.Heartbeat(ctx, updated, AgentHeartbeatInput{
+		Metrics: &domain.AgentMetricsSnapshot{
+			CacheSizeMB:      128,
+			BuildCacheSizeMB: 128,
+			CacheHitRate:     85.5,
+			CollectedAt:      time.Now().UTC(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Heartbeat failed: %v", err)
+	}
+	if hbRes.PruneCache == nil || hbRes.PruneCache.ID != cmd.ID {
+		t.Fatalf("expected HeartbeatResponse to deliver pending prune command %s, got %+v", cmd.ID, hbRes.PruneCache)
+	}
+
+	if err := agentSvc.ReportCachePruned(ctx, updated, domain.AgentCachePruneResult{
+		CommandID:      cmd.ID,
+		Scope:          cmd.Scope,
+		FreedMB:        128,
+		VolumesRemoved: 2,
+		CompletedAt:    time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("ReportCachePruned failed: %v", err)
+	}
+
+	hbAfter, err := agentSvc.Heartbeat(ctx, updated, AgentHeartbeatInput{})
+	if err != nil {
+		t.Fatalf("Heartbeat after prune report failed: %v", err)
+	}
+	if hbAfter.PruneCache != nil {
+		t.Fatalf("expected pending prune command cleared after ReportCachePruned, got %+v", hbAfter.PruneCache)
 	}
 }
