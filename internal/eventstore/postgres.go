@@ -346,10 +346,16 @@ func (b *PostgresBackend) QueryAgentMetrics(ctx context.Context, agentID uuid.UU
 }
 
 func (b *PostgresBackend) GetSummary(ctx context.Context, since time.Time) (*domain.EventSummary, error) {
+	now := time.Now().UTC()
+	bucketDur := bucketDurationForWindow(since, now)
+	bucketSec := int64(bucketDur.Seconds())
+
 	sum := &domain.EventSummary{
-		Driver:     "postgres",
-		ByCategory: map[string]int64{},
-		BySeverity: map[string]int64{},
+		Driver:        "postgres",
+		ByCategory:    map[string]int64{},
+		BySeverity:    map[string]int64{},
+		BucketSeconds: int(bucketSec),
+		Timeline:      []domain.EventVolumeBucket{},
 	}
 
 	var (
@@ -392,7 +398,67 @@ func (b *PostgresBackend) GetSummary(ctx context.Context, since time.Time) (*dom
 	}
 	sevRows.Close()
 
+	var tlRows *sql.Rows
+	if since.IsZero() {
+		tlRows, err = b.db.QueryContext(ctx, `
+			SELECT (FLOOR(EXTRACT(EPOCH FROM occurred_at) / $1)::BIGINT * $1) AS bucket_ts, category, COUNT(*)::BIGINT AS cnt
+			FROM events
+			GROUP BY bucket_ts, category
+			ORDER BY bucket_ts ASC`, bucketSec)
+	} else {
+		tlRows, err = b.db.QueryContext(ctx, `
+			SELECT (FLOOR(EXTRACT(EPOCH FROM occurred_at) / $1)::BIGINT * $1) AS bucket_ts, category, COUNT(*)::BIGINT AS cnt
+			FROM events
+			WHERE occurred_at >= $2
+			GROUP BY bucket_ts, category
+			ORDER BY bucket_ts ASC`, bucketSec, since.UTC())
+	}
+	if err != nil {
+		return nil, fmt.Errorf("postgres event summary timeline: %w", err)
+	}
+	rawTimeline := make(map[int64]map[string]int64)
+	for tlRows.Next() {
+		var bucketTS int64
+		var cat string
+		var cnt int64
+		if scanErr := tlRows.Scan(&bucketTS, &cat, &cnt); scanErr == nil {
+			if rawTimeline[bucketTS] == nil {
+				rawTimeline[bucketTS] = make(map[string]int64)
+			}
+			rawTimeline[bucketTS][cat] += cnt
+		}
+	}
+	tlRows.Close()
+	sum.Timeline = buildEventTimeline(rawTimeline, since, now, bucketDur)
+
 	return sum, nil
+}
+
+func (b *PostgresBackend) Prune(ctx context.Context, opts domain.EventPruneOptions) (int64, error) {
+	if opts.Before.IsZero() {
+		return 0, fmt.Errorf("%w: prune cutoff timestamp is required", domain.ErrValidation)
+	}
+	var conds []string
+	var args []any
+	args = append(args, opts.Before.UTC())
+	conds = append(conds, "occurred_at < $1")
+	if cat := strings.TrimSpace(opts.Category); cat != "" && cat != "all" {
+		args = append(args, cat)
+		conds = append(conds, fmt.Sprintf("category = $%d", len(args)))
+	}
+	if sev := strings.TrimSpace(opts.Severity); sev != "" && sev != "all" {
+		args = append(args, sev)
+		conds = append(conds, fmt.Sprintf("severity = $%d", len(args)))
+	}
+	res, err := b.db.ExecContext(ctx, "DELETE FROM events WHERE "+strings.Join(conds, " AND "), args...)
+	if err != nil {
+		return 0, fmt.Errorf("postgres prune events: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func (b *PostgresBackend) PruneExpired(ctx context.Context, retentionDays int) error {
@@ -452,8 +518,17 @@ func parseMetricPoint(ts time.Time, raw []byte) domain.AgentMetricPoint {
 		LoadAvg1           float64 `json:"load_avg_1"`
 		CacheHitCount      int64   `json:"cache_hit_count"`
 		CacheMissCount     int64   `json:"cache_miss_count"`
+		CacheSizeMB        int64   `json:"cache_size_mb"`
+		BuildCacheSizeMB   int64   `json:"build_cache_size_mb"`
+		DinDCacheSizeMB    int64   `json:"dind_cache_size_mb"`
+		DockerImagesMB     int64   `json:"docker_images_mb"`
+		CacheHitRate       float64 `json:"cache_hit_rate"`
 	}
 	_ = json.Unmarshal(raw, &p)
+	hitRate := p.CacheHitRate
+	if hitRate == 0 && p.CacheHitCount+p.CacheMissCount > 0 {
+		hitRate = float64(int((float64(p.CacheHitCount)*100.0/float64(p.CacheHitCount+p.CacheMissCount))*10+0.5)) / 10
+	}
 	return domain.AgentMetricPoint{
 		Timestamp:          ts.UTC(),
 		CPUUsagePercent:    p.CPUUsagePercent,
@@ -464,5 +539,10 @@ func parseMetricPoint(ts time.Time, raw []byte) domain.AgentMetricPoint {
 		LoadAvg1:           p.LoadAvg1,
 		CacheHitCount:      p.CacheHitCount,
 		CacheMissCount:     p.CacheMissCount,
+		CacheSizeMB:        p.CacheSizeMB,
+		BuildCacheSizeMB:   p.BuildCacheSizeMB,
+		DinDCacheSizeMB:    p.DinDCacheSizeMB,
+		DockerImagesMB:     p.DockerImagesMB,
+		CacheHitRate:       hitRate,
 	}
 }

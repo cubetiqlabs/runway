@@ -89,18 +89,6 @@ function JobsPage() {
     },
   })
 
-  const form = useForm({
-    defaultValues: { reason: "" },
-    onSubmit: async ({ value }) => {
-      if (!actionJob) return
-      await moderationMutation.mutateAsync({
-        id: actionJob.job.id,
-        mode: actionJob.mode,
-        reason: value.reason.trim() || undefined,
-      })
-    },
-  })
-
   const columns: DataTableColumn<WorkflowJob>[] = useMemo(
     () => [
       {
@@ -188,7 +176,6 @@ function JobsPage() {
                 type="button"
                 size="xs"
                 onClick={() => {
-                  form.reset({ reason: "" })
                   setActionJob({ job, mode: "approve" })
                 }}
               >
@@ -200,7 +187,6 @@ function JobsPage() {
                 size="xs"
                 variant="destructive"
                 onClick={() => {
-                  form.reset({ reason: "" })
                   setActionJob({ job, mode: "reject" })
                 }}
               >
@@ -215,7 +201,7 @@ function JobsPage() {
           ),
       },
     ],
-    [form]
+    []
   )
 
   return (
@@ -307,52 +293,89 @@ function JobsPage() {
               {actionJob?.job.repo_full_name} — {actionJob?.job.job_name}
             </DialogDescription>
           </DialogHeader>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              e.stopPropagation()
-              void form.handleSubmit()
-            }}
-            className="space-y-3"
-          >
-            <form.Field name="reason">
-              {(field) => (
-                <Field>
-                  <FieldLabel htmlFor="mod-reason">Moderation Reason (recorded in audit log)</FieldLabel>
-                  <Input
-                    id="mod-reason"
-                    name={field.name}
-                    value={field.state.value}
-                    onBlur={field.handleBlur}
-                    onChange={(e) => field.handleChange(e.target.value)}
-                    placeholder={
-                      actionJob?.mode === "approve"
-                        ? "Verified PR diff and trusted contributor"
-                        : "Untrusted workflow modification"
-                    }
-                  />
-                </Field>
-              )}
-            </form.Field>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setActionJob(null)}>
-                Cancel
-              </Button>
-              <form.Subscribe selector={(state) => state.isSubmitting}>
-                {(isSubmitting) => (
-                  <Button
-                    type="submit"
-                    disabled={isSubmitting || moderationMutation.isPending}
-                    variant={actionJob?.mode === "reject" ? "destructive" : "default"}
-                  >
-                    {actionJob?.mode === "approve" ? "Approve & Provision" : "Reject Job"}
-                  </Button>
-                )}
-              </form.Subscribe>
-            </DialogFooter>
-          </form>
+          {actionJob && (
+            <JobModerationFormBody
+              key={`${actionJob.job.id}-${actionJob.mode}`}
+              mode={actionJob.mode}
+              isSaving={moderationMutation.isPending}
+              onCancel={() => setActionJob(null)}
+              onSubmit={async (reason) => {
+                await moderationMutation.mutateAsync({
+                  id: actionJob.job.id,
+                  mode: actionJob.mode,
+                  reason: reason.trim() || undefined,
+                })
+              }}
+            />
+          )}
         </DialogContent>
       </Dialog>
     </div>
+  )
+}
+
+function JobModerationFormBody({
+  mode,
+  isSaving,
+  onCancel,
+  onSubmit,
+}: {
+  mode: "approve" | "reject"
+  isSaving: boolean
+  onCancel: () => void
+  onSubmit: (reason: string) => Promise<void>
+}) {
+  const form = useForm({
+    defaultValues: { reason: "" },
+    onSubmit: async ({ value }) => {
+      await onSubmit(value.reason)
+    },
+  })
+
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        void form.handleSubmit()
+      }}
+      className="space-y-3"
+    >
+      <form.Field name="reason">
+        {(field) => (
+          <Field>
+            <FieldLabel htmlFor="mod-reason">Moderation Reason (recorded in audit log)</FieldLabel>
+            <Input
+              id="mod-reason"
+              name={field.name}
+              value={field.state.value}
+              onBlur={field.handleBlur}
+              onChange={(e) => field.handleChange(e.target.value)}
+              placeholder={
+                mode === "approve"
+                  ? "Verified PR diff and trusted contributor"
+                  : "Untrusted workflow modification"
+              }
+            />
+          </Field>
+        )}
+      </form.Field>
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={onCancel}>
+          Cancel
+        </Button>
+        <form.Subscribe selector={(state) => state.isSubmitting}>
+          {(isSubmitting) => (
+            <Button
+              type="submit"
+              disabled={isSubmitting || isSaving}
+              variant={mode === "reject" ? "destructive" : "default"}
+            >
+              {mode === "approve" ? "Approve & Provision" : "Reject Job"}
+            </Button>
+          )}
+        </form.Subscribe>
+      </DialogFooter>
+    </form>
   )
 }

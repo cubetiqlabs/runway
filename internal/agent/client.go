@@ -30,8 +30,9 @@ type HeartbeatRequest struct {
 }
 
 type HeartbeatResponse struct {
-	Status        string      `json:"status"`
-	CancelTaskIDs []uuid.UUID `json:"cancel_task_ids"`
+	Status        string                       `json:"status"`
+	CancelTaskIDs []uuid.UUID                  `json:"cancel_task_ids"`
+	PruneCache    *domain.AgentCachePruneCommand `json:"prune_cache,omitempty"`
 }
 
 type TaskPayload struct {
@@ -108,6 +109,11 @@ func (c *Client) ShipTaskLogs(ctx context.Context, taskID uuid.UUID, entries []d
 		"entries": entries,
 	}
 	_, err := c.doJSON(ctx, http.MethodPost, "/api/v1/agent/tasks/"+taskID.String()+"/logs", body, nil)
+	return err
+}
+
+func (c *Client) ReportCachePruned(ctx context.Context, res domain.AgentCachePruneResult) error {
+	_, err := c.doJSON(ctx, http.MethodPost, "/api/v1/agent/cache-pruned", res, nil)
 	return err
 }
 

@@ -10,6 +10,25 @@ import (
 	"github.com/cubetiqlabs/runway/internal/domain"
 )
 
+// CacheUsageReport summarizes build cache, DinD cache, and container/image footprint on an agent host.
+type CacheUsageReport struct {
+	BuildCacheMB       int64
+	DinDCacheMB        int64
+	DockerImagesMB     int64
+	DockerBuildCacheMB int64
+	CacheVolumeCount   int
+	ImagesCount        int
+	ContainersRunning  int
+}
+
+// CachePruneReport reports what was reclaimed during an agent cache prune operation.
+type CachePruneReport struct {
+	Scope          string
+	FreedMB        int64
+	VolumesRemoved int
+	ImagesRemoved  int
+}
+
 // MetricsCollector samples host CPU, memory, disk, load, uptime, and cache telemetry.
 type MetricsCollector struct {
 	workDir   string
@@ -36,18 +55,46 @@ func NewMetricsCollector(workDir string) *MetricsCollector {
 	return m
 }
 
-func (m *MetricsCollector) Collect(sandboxRuntime string, isolatedDinD bool, cacheHits, cacheMisses, completed, failed, cancelled, avgDurMS int64) domain.AgentMetricsSnapshot {
+func (m *MetricsCollector) Collect(
+	sandboxRuntime string,
+	isolatedDinD bool,
+	cacheHits, cacheMisses int64,
+	cacheUsage CacheUsageReport,
+	lastPruneAt *time.Time,
+	lastPruneFreedMB int64,
+	completed, failed, cancelled, avgDurMS int64,
+) domain.AgentMetricsSnapshot {
+	var hitRate float64
+	if total := cacheHits + cacheMisses; total > 0 {
+		hitRate = round1(float64(cacheHits) * 100.0 / float64(total))
+	}
+
+	localBuildMB := quickDirSizeMB(m.cacheDir, 2000)
+	buildCacheMB := cacheUsage.BuildCacheMB + localBuildMB
+	totalCacheMB := buildCacheMB + cacheUsage.DinDCacheMB + cacheUsage.DockerBuildCacheMB
+
 	snap := domain.AgentMetricsSnapshot{
-		UptimeSec:         int64(time.Since(m.startedAt).Seconds()),
-		SandboxRuntime:    sandboxRuntime,
-		IsolatedDinD:      isolatedDinD,
-		CacheHitCount:     cacheHits,
-		CacheMissCount:    cacheMisses,
-		TasksCompleted:    completed,
-		TasksFailed:       failed,
-		TasksCancelled:    cancelled,
-		AvgTaskDurationMS: avgDurMS,
-		CollectedAt:       time.Now().UTC(),
+		UptimeSec:               int64(time.Since(m.startedAt).Seconds()),
+		SandboxRuntime:          sandboxRuntime,
+		IsolatedDinD:            isolatedDinD,
+		CacheHitCount:           cacheHits,
+		CacheMissCount:          cacheMisses,
+		CacheSizeMB:             totalCacheMB,
+		BuildCacheSizeMB:        buildCacheMB,
+		DinDCacheSizeMB:         cacheUsage.DinDCacheMB,
+		DockerImagesMB:          cacheUsage.DockerImagesMB,
+		DockerBuildCacheMB:      cacheUsage.DockerBuildCacheMB,
+		CacheVolumeCount:        cacheUsage.CacheVolumeCount,
+		DockerImagesCount:       cacheUsage.ImagesCount,
+		DockerContainersRunning: cacheUsage.ContainersRunning,
+		CacheHitRate:            hitRate,
+		LastCachePruneAt:        lastPruneAt,
+		LastCachePruneFreedMB:   lastPruneFreedMB,
+		TasksCompleted:          completed,
+		TasksFailed:             failed,
+		TasksCancelled:          cancelled,
+		AvgTaskDurationMS:       avgDurMS,
+		CollectedAt:             time.Now().UTC(),
 	}
 
 	m.fillPlatformMetrics(&snap)
@@ -58,7 +105,6 @@ func (m *MetricsCollector) Collect(sandboxRuntime string, isolatedDinD bool, cac
 	if snap.DiskTotalGB > 0 && snap.DiskUsagePercent <= 0 {
 		snap.DiskUsagePercent = round1(snap.DiskUsedGB * 100.0 / snap.DiskTotalGB)
 	}
-	snap.CacheSizeMB = quickDirSizeMB(m.cacheDir, 2000)
 	return snap
 }
 

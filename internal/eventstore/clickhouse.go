@@ -362,10 +362,16 @@ func (b *ClickHouseBackend) QueryAgentMetrics(ctx context.Context, agentID uuid.
 }
 
 func (b *ClickHouseBackend) GetSummary(ctx context.Context, since time.Time) (*domain.EventSummary, error) {
+	now := time.Now().UTC()
+	bucketDur := bucketDurationForWindow(since, now)
+	bucketSec := int64(bucketDur.Seconds())
+
 	sum := &domain.EventSummary{
-		Driver:     "clickhouse",
-		ByCategory: map[string]int64{},
-		BySeverity: map[string]int64{},
+		Driver:        "clickhouse",
+		ByCategory:    map[string]int64{},
+		BySeverity:    map[string]int64{},
+		BucketSeconds: int(bucketSec),
+		Timeline:      []domain.EventVolumeBucket{},
 	}
 	params := map[string]string{}
 	whereClause := ""
@@ -409,7 +415,76 @@ func (b *ClickHouseBackend) GetSummary(ctx context.Context, since time.Time) (*d
 			}
 		}
 	}
+
+	tlSQL := fmt.Sprintf(`SELECT toUnixTimestamp(toStartOfInterval(occurred_at, INTERVAL %d SECOND)) AS bucket_ts, category, count() AS cnt FROM %s.events%s GROUP BY bucket_ts, category ORDER BY bucket_ts ASC FORMAT JSON`,
+		bucketSec, b.database, whereClause)
+	tlRaw, err := b.execQuery(ctx, tlSQL, params, false)
+	if err != nil {
+		return nil, err
+	}
+	var tlResp struct {
+		Data []struct {
+			BucketTS json.Number `json:"bucket_ts"`
+			Category string      `json:"category"`
+			Cnt      json.Number `json:"cnt"`
+		} `json:"data"`
+	}
+	rawTimeline := make(map[int64]map[string]int64)
+	if err := json.Unmarshal(tlRaw, &tlResp); err == nil {
+		for _, r := range tlResp.Data {
+			tsVal, tsErr := r.BucketTS.Int64()
+			cntVal, cntErr := r.Cnt.Int64()
+			if tsErr == nil && cntErr == nil {
+				if rawTimeline[tsVal] == nil {
+					rawTimeline[tsVal] = make(map[string]int64)
+				}
+				rawTimeline[tsVal][r.Category] += cntVal
+			}
+		}
+	}
+	sum.Timeline = buildEventTimeline(rawTimeline, since, now, bucketDur)
+
 	return sum, nil
+}
+
+func (b *ClickHouseBackend) Prune(ctx context.Context, opts domain.EventPruneOptions) (int64, error) {
+	if opts.Before.IsZero() {
+		return 0, fmt.Errorf("%w: prune cutoff timestamp is required", domain.ErrValidation)
+	}
+	params := map[string]string{
+		"param_before": opts.Before.UTC().Format("2006-01-02 15:04:05.000"),
+	}
+	conds := []string{"occurred_at < parseDateTime64BestEffort({before:String}, 3, 'UTC')"}
+	if cat := strings.TrimSpace(opts.Category); cat != "" && cat != "all" {
+		params["param_category"] = cat
+		conds = append(conds, "category = {category:String}")
+	}
+	if sev := strings.TrimSpace(opts.Severity); sev != "" && sev != "all" {
+		params["param_severity"] = sev
+		conds = append(conds, "severity = {severity:String}")
+	}
+	whereClause := strings.Join(conds, " AND ")
+
+	var deleted int64
+	countSQL := fmt.Sprintf("SELECT count() AS cnt FROM %s.events WHERE %s FORMAT JSON", b.database, whereClause)
+	if countRaw, err := b.execQuery(ctx, countSQL, params, false); err == nil {
+		var resp struct {
+			Data []struct {
+				Cnt json.Number `json:"cnt"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(countRaw, &resp) == nil && len(resp.Data) > 0 {
+			if n, convErr := resp.Data[0].Cnt.Int64(); convErr == nil {
+				deleted = n
+			}
+		}
+	}
+
+	delSQL := fmt.Sprintf("ALTER TABLE %s.events DELETE WHERE %s SETTINGS mutations_sync = 1", b.database, whereClause)
+	if _, err := b.execQuery(ctx, delSQL, params, false); err != nil {
+		return 0, fmt.Errorf("clickhouse prune events: %w", err)
+	}
+	return deleted, nil
 }
 
 func (b *ClickHouseBackend) PruneExpired(context.Context, int) error {

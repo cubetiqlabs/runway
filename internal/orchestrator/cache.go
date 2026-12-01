@@ -192,6 +192,28 @@ func (c *CacheManager) ReleaseDinDCacheSlot(volName string) {
 	delete(c.dindVolIndex, volName)
 }
 
+// IsVolumeLeased returns true when a DinD layer cache volume is currently leased by an active job.
+func (c *CacheManager) IsVolumeLeased(volName string) bool {
+	if volName == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.dindVolIndex[volName]
+	return ok
+}
+
+// ForgetVolume removes cached host presence and permission healing state when a volume is deleted.
+func (c *CacheManager) ForgetVolume(volName string) {
+	if volName == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.knownVolumes, volName)
+	delete(c.healedVolumes, volName)
+	c.mu.Unlock()
+}
+
 // CacheEnvVars returns build-tool cache and parallelism environment variables.
 func CacheEnvVars(cacheRoot, buildProfile string, vcpu int) []string {
 	root := strings.TrimRight(strings.TrimSpace(cacheRoot), "/")

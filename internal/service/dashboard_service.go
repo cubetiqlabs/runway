@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
@@ -94,6 +95,55 @@ func (s *DashboardService) GetEventSummary(ctx context.Context, since time.Time)
 	return cache.GetOrLoad(ctx, s.getCache(), key, 5*time.Second, func(c context.Context) (*domain.EventSummary, error) {
 		return es.GetSummary(c, since)
 	})
+}
+
+func (s *DashboardService) PruneEvents(ctx context.Context, opts domain.EventPruneOptions, actor *domain.User, ip string) (*domain.EventPruneResult, error) {
+	if opts.Before.IsZero() {
+		return nil, fmt.Errorf("%w: valid prune cutoff timestamp is required", domain.ErrValidation)
+	}
+	es := s.getEventStore()
+	if es == nil {
+		return &domain.EventPruneResult{
+			Deleted:  0,
+			Before:   opts.Before.UTC(),
+			Category: opts.Category,
+			Severity: opts.Severity,
+		}, nil
+	}
+	deleted, err := es.Prune(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if c := s.getCache(); c != nil {
+		_ = c.DeletePrefix(ctx, "dashboard:event_summary:")
+	}
+	if s.auditRepo != nil {
+		meta, _ := json.Marshal(map[string]any{
+			"before":   opts.Before.UTC().Format(time.RFC3339),
+			"category": opts.Category,
+			"severity": opts.Severity,
+			"deleted":  deleted,
+		})
+		entry := &domain.AuditLog{
+			ActorLabel:   "system",
+			Action:       "events.pruned",
+			ResourceType: "event_store",
+			ResourceID:   es.Driver(),
+			Metadata:     meta,
+			IPAddress:    ip,
+		}
+		if actor != nil {
+			entry.ActorID = &actor.ID
+			entry.ActorLabel = actor.Email
+		}
+		_ = s.auditRepo.AppendAuditLog(ctx, entry)
+	}
+	return &domain.EventPruneResult{
+		Deleted:  deleted,
+		Before:   opts.Before.UTC(),
+		Category: opts.Category,
+		Severity: opts.Severity,
+	}, nil
 }
 
 type GitHubAppSettingsStatus struct {

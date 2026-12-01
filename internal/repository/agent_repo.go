@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -25,7 +26,7 @@ func (r *AgentRepo) agentQuery(ctx context.Context) *gorm.DB {
 		Table("agents a").
 		Select(`a.id, a.name, a.token_prefix, a.token_hash, a.os, a.arch, a.runtime, a.sandbox_runtime, a.labels,
 			a.pool_id, COALESCE(p.name, '') AS pool_name, a.version, a.hostname, a.cpu_count,
-			a.memory_mb, a.max_concurrency, a.active_jobs, a.status, a.metrics, a.last_heartbeat_at,
+			a.memory_mb, a.max_concurrency, a.active_jobs, a.status, a.metrics, a.pending_command, a.last_heartbeat_at,
 			a.created_at, a.updated_at`).
 		Joins("LEFT JOIN runner_pools p ON p.id = a.pool_id")
 }
@@ -49,6 +50,7 @@ func (r *AgentRepo) Create(ctx context.Context, agent *domain.Agent) error {
 		ActiveJobs:      agent.ActiveJobs,
 		Status:          defaultStr(string(agent.Status), string(domain.AgentOffline)),
 		Metrics:         nonEmptyJSON(agent.Metrics),
+		PendingCommand:  nonEmptyJSON(agent.PendingCommand),
 		LastHeartbeatAt: agent.LastHeartbeatAt,
 	}
 	if err := r.db.WithContext(ctx).Create(&m).Error; err != nil {
@@ -113,7 +115,7 @@ func (r *AgentRepo) List(ctx context.Context, filter domain.AgentFilter) ([]doma
 	var models []AgentModel
 	err := q.Select(`a.id, a.name, a.token_prefix, a.token_hash, a.os, a.arch, a.runtime, a.sandbox_runtime, a.labels,
 			a.pool_id, COALESCE(p.name, '') AS pool_name, a.version, a.hostname, a.cpu_count,
-			a.memory_mb, a.max_concurrency, a.active_jobs, a.status, a.metrics, a.last_heartbeat_at,
+			a.memory_mb, a.max_concurrency, a.active_jobs, a.status, a.metrics, a.pending_command, a.last_heartbeat_at,
 			a.created_at, a.updated_at`).
 		Joins("LEFT JOIN runner_pools p ON p.id = a.pool_id").
 		Scopes(applySort(filter.PageParams, sortCols, "a.created_at DESC"), paginate(filter.PageParams)).
@@ -774,6 +776,40 @@ func (r *AgentRepo) FailTasksForOfflineAgents(ctx context.Context) ([]domain.Age
 		return nil, mapGormError(err)
 	}
 	return failed, nil
+}
+
+func (r *AgentRepo) SetPendingCommand(ctx context.Context, agentID uuid.UUID, cmd json.RawMessage) error {
+	now := time.Now().UTC()
+	res := r.db.WithContext(ctx).Model(&AgentModel{}).
+		Where("id = ?", agentID).
+		Updates(map[string]any{
+			"pending_command": gorm.Expr("?::jsonb", string(nonEmptyJSON(cmd))),
+			"updated_at":      now,
+		})
+	if res.Error != nil {
+		return mapGormError(res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+func (r *AgentRepo) ClearPendingCommand(ctx context.Context, agentID uuid.UUID) error {
+	now := time.Now().UTC()
+	res := r.db.WithContext(ctx).Model(&AgentModel{}).
+		Where("id = ?", agentID).
+		Updates(map[string]any{
+			"pending_command": gorm.Expr("'{}'::jsonb"),
+			"updated_at":      now,
+		})
+	if res.Error != nil {
+		return mapGormError(res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
 }
 
 func defaultStr(s, fallback string) string {

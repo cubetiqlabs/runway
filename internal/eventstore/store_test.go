@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -55,7 +56,30 @@ func (m *memBackend) GetSummary(_ context.Context, _ time.Time) (*domain.EventSu
 		TotalEvents: int64(len(m.events)),
 		ByCategory:  map[string]int64{},
 		BySeverity:  map[string]int64{},
+		Timeline:    []domain.EventVolumeBucket{},
 	}, nil
+}
+func (m *memBackend) Prune(_ context.Context, opts domain.EventPruneOptions) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	kept := m.events[:0]
+	var deleted int64
+	for _, ev := range m.events {
+		match := ev.OccurredAt.Before(opts.Before)
+		if match && opts.Category != "" && ev.Category != opts.Category {
+			match = false
+		}
+		if match && opts.Severity != "" && ev.Severity != opts.Severity {
+			match = false
+		}
+		if match {
+			deleted++
+		} else {
+			kept = append(kept, ev)
+		}
+	}
+	m.events = kept
+	return deleted, nil
 }
 func (m *memBackend) PruneExpired(context.Context, int) error { return nil }
 func (m *memBackend) Ping(context.Context) error              { return nil }
@@ -136,6 +160,9 @@ func TestClickHouseBackendSchemaInsertAndQuery(t *testing.T) {
 
 			w.Header().Set("Content-Type", "application/json")
 			switch {
+			case strings.Contains(sqlText, "GROUP BY bucket_ts, category"):
+				tsStr := strconv.FormatInt((time.Now().UTC().Unix()/300)*300, 10)
+				_, _ = w.Write([]byte(`{"data":[{"bucket_ts":` + tsStr + `,"category":"webhook","cnt":"1"}]}`))
 			case strings.Contains(sqlText, "SELECT count()"):
 				_, _ = w.Write([]byte(`{"data":[{"cnt":"1"}]}`))
 			case strings.Contains(sqlText, "FROM runway.events") && strings.Contains(sqlText, "LIMIT"):
@@ -226,5 +253,86 @@ func TestPostgresWhereBuilderAndMonthlyPartitionDDL(t *testing.T) {
 	reverseMetricPoints(pts)
 	if pts[0].CPUUsagePercent != 10 || pts[2].CPUUsagePercent != 30 {
 		t.Fatalf("expected ascending chronological order after reverse, got %+v", pts)
+	}
+}
+
+func TestEventTimelineAndPrune(t *testing.T) {
+	now := time.Unix(1700000400, 0).UTC()
+	since := now.Add(-15 * time.Minute)
+	dur := bucketDurationForWindow(since, now)
+	if dur != time.Minute {
+		t.Fatalf("expected 1m bucket for 15m window, got %v", dur)
+	}
+
+	b1 := (since.Add(2*time.Minute).Unix() / 60) * 60
+	raw := map[int64]map[string]int64{
+		b1: {"webhook": 3, "audit": 2},
+	}
+	tl := buildEventTimeline(raw, since, now, dur)
+	if len(tl) < 15 {
+		t.Fatalf("expected >=15 gap-filled timeline buckets, got %d", len(tl))
+	}
+	found := false
+	for _, b := range tl {
+		if b.Timestamp.Unix() == b1 {
+			found = true
+			if b.Total != 5 || b.ByCategory["webhook"] != 3 || b.ByCategory["audit"] != 2 {
+				t.Fatalf("unexpected bucket totals: %+v", b)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected bucket %d present in timeline", b1)
+	}
+
+	backend := &memBackend{
+		events: []domain.Event{
+			{ID: uuid.New(), OccurredAt: now.Add(-48 * time.Hour), Category: "agent_metric", Severity: "info"},
+			{ID: uuid.New(), OccurredAt: now.Add(-48 * time.Hour), Category: "audit", Severity: "warn"},
+			{ID: uuid.New(), OccurredAt: now.Add(-1 * time.Hour), Category: "agent_metric", Severity: "info"},
+		},
+	}
+	store := NewBufferedStore(backend, config.EventStoreConfig{BatchSize: 10, FlushInterval: 50 * time.Millisecond}, zap.NewNop())
+	defer store.Close(context.Background())
+
+	deleted, err := store.Prune(context.Background(), domain.EventPruneOptions{
+		Before:   now.Add(-24 * time.Hour),
+		Category: "agent_metric",
+	})
+	if err != nil || deleted != 1 {
+		t.Fatalf("expected 1 pruned agent_metric event, got deleted=%d err=%v", deleted, err)
+	}
+	if len(backend.events) != 2 {
+		t.Fatalf("expected 2 remaining events after scoped prune, got %d", len(backend.events))
+	}
+
+	// ClickHouse backend prune verifies count + ALTER TABLE DELETE query.
+	var chQueries []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		sqlText := string(body)
+		chQueries = append(chQueries, sqlText)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(sqlText, "SELECT count()") {
+			_, _ = w.Write([]byte(`{"data":[{"cnt":"42"}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	ch, err := NewClickHouseBackend(config.EventStoreConfig{ClickHouseURL: ts.URL, ClickHouseDatabase: "runway"})
+	if err != nil {
+		t.Fatalf("NewClickHouseBackend: %v", err)
+	}
+	chDeleted, err := ch.Prune(context.Background(), domain.EventPruneOptions{
+		Before:   now.Add(-7 * 24 * time.Hour),
+		Severity: "info",
+	})
+	if err != nil || chDeleted != 42 {
+		t.Fatalf("expected 42 deleted from ClickHouse mock, got %d err=%v", chDeleted, err)
+	}
+	if len(chQueries) < 2 || !strings.Contains(chQueries[1], "ALTER TABLE runway.events DELETE WHERE") {
+		t.Fatalf("unexpected ClickHouse prune queries: %v", chQueries)
 	}
 }

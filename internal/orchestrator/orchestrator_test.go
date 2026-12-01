@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -307,6 +308,12 @@ func (s *stubAgentRepo) FailTasksForOfflineAgents(context.Context) ([]domain.Age
 	out := append([]domain.AgentTask(nil), s.failedTasks...)
 	s.failedTasks = nil
 	return out, nil
+}
+func (s *stubAgentRepo) SetPendingCommand(context.Context, uuid.UUID, json.RawMessage) error {
+	return nil
+}
+func (s *stubAgentRepo) ClearPendingCommand(context.Context, uuid.UUID) error {
+	return nil
 }
 
 func TestAgentProvisionerHealthyDetectsOfflineAgent(t *testing.T) {

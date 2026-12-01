@@ -446,6 +446,7 @@ type AgentModel struct {
 	ActiveJobs      int              `gorm:"not null;default:0"`
 	Status          string           `gorm:"type:text;index;not null;default:'offline'"`
 	Metrics         json.RawMessage  `gorm:"type:jsonb;not null;default:'{}'"`
+	PendingCommand  json.RawMessage  `gorm:"column:pending_command;type:jsonb;not null;default:'{}'"`
 	LastHeartbeatAt *time.Time
 	CreatedAt       time.Time `gorm:"not null;default:now()"`
 	UpdatedAt       time.Time `gorm:"not null;default:now()"`
@@ -474,6 +475,7 @@ func (m AgentModel) toDomain() domain.Agent {
 		ActiveJobs:      m.ActiveJobs,
 		Status:          domain.AgentStatus(m.Status),
 		Metrics:         nonEmptyJSON(m.Metrics),
+		PendingCommand:  nonEmptyJSON(m.PendingCommand),
 		LastHeartbeatAt: m.LastHeartbeatAt,
 		CreatedAt:       m.CreatedAt,
 		UpdatedAt:       m.UpdatedAt,

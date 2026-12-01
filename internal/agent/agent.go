@@ -26,6 +26,14 @@ type CacheStatsProvider interface {
 	CacheStats() (hits, misses int64)
 }
 
+type CacheInspector interface {
+	InspectCache(ctx context.Context) CacheUsageReport
+}
+
+type CachePruner interface {
+	PruneCache(ctx context.Context, scope string) (CachePruneReport, error)
+}
+
 type Agent struct {
 	cfg        Config
 	log        *zap.Logger
@@ -48,6 +56,12 @@ type Agent struct {
 
 	cancelMu sync.Mutex
 	cancels  map[uuid.UUID]context.CancelFunc
+
+	pruneMu          sync.Mutex
+	inFlightPruneID  uuid.UUID
+	lastPruneID      uuid.UUID
+	lastPruneAt      *time.Time
+	lastPruneFreedMB int64
 
 	pollNowCh       chan struct{}
 	updateRestartCh chan string
@@ -308,6 +322,21 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 	if csp, ok := a.executor.(CacheStatsProvider); ok {
 		cacheHits, cacheMisses = csp.CacheStats()
 	}
+	var cacheUsage CacheUsageReport
+	if ci, ok := a.executor.(CacheInspector); ok {
+		inspectCtx, inspectCancel := context.WithTimeout(hbCtx, 4*time.Second)
+		cacheUsage = ci.InspectCache(inspectCtx)
+		inspectCancel()
+	}
+	a.pruneMu.Lock()
+	var lastPruneAt *time.Time
+	if a.lastPruneAt != nil {
+		t := *a.lastPruneAt
+		lastPruneAt = &t
+	}
+	lastPruneFreedMB := a.lastPruneFreedMB
+	a.pruneMu.Unlock()
+
 	completed := a.tasksCompleted.Load()
 	failed := a.tasksFailed.Load()
 	cancelled := a.tasksCancelled.Load()
@@ -324,6 +353,9 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 			a.dockerOpts.SandboxRuntime,
 			a.dockerOpts.IsolatedDinD,
 			cacheHits, cacheMisses,
+			cacheUsage,
+			lastPruneAt,
+			lastPruneFreedMB,
 			completed, failed, cancelled, avgDurMS,
 		)
 		memTotalMB = snap.MemoryTotalMB
@@ -374,6 +406,84 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 			a.log.Info("cancelling active task per control plane", zap.String("task_id", id.String()))
 			cancelFn()
 		}
+	}
+
+	if res.PruneCache != nil && res.PruneCache.ID != uuid.Nil {
+		cmd := *res.PruneCache
+		a.pruneMu.Lock()
+		alreadyHandled := cmd.ID == a.inFlightPruneID || cmd.ID == a.lastPruneID
+		if !alreadyHandled {
+			a.inFlightPruneID = cmd.ID
+		}
+		a.pruneMu.Unlock()
+		if !alreadyHandled {
+			go a.handlePruneCacheCommand(ctx, cmd)
+		}
+	}
+}
+
+func (a *Agent) handlePruneCacheCommand(ctx context.Context, cmd domain.AgentCachePruneCommand) {
+	a.log.Info("executing cache prune command",
+		zap.String("command_id", cmd.ID.String()),
+		zap.String("scope", cmd.Scope),
+		zap.String("requested_by", cmd.RequestedBy),
+	)
+
+	pruneCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	result := domain.AgentCachePruneResult{
+		CommandID:   cmd.ID,
+		Scope:       cmd.Scope,
+		CompletedAt: time.Now().UTC(),
+	}
+
+	if pruner, ok := a.executor.(CachePruner); ok {
+		rep, err := pruner.PruneCache(pruneCtx, cmd.Scope)
+		if rep.Scope != "" {
+			result.Scope = rep.Scope
+		}
+		result.FreedMB = rep.FreedMB
+		result.VolumesRemoved = rep.VolumesRemoved
+		result.ImagesRemoved = rep.ImagesRemoved
+		if err != nil {
+			result.Error = err.Error()
+		}
+	} else {
+		result.Error = "executor does not support cache pruning"
+	}
+
+	a.pruneMu.Lock()
+	a.inFlightPruneID = uuid.Nil
+	a.lastPruneID = cmd.ID
+	if result.Error == "" {
+		now := result.CompletedAt
+		a.lastPruneAt = &now
+		a.lastPruneFreedMB = result.FreedMB
+	}
+	a.pruneMu.Unlock()
+
+	if result.Error != "" {
+		a.log.Warn("agent cache prune failed", zap.String("command_id", cmd.ID.String()), zap.String("error", result.Error))
+	} else {
+		a.log.Info("agent cache prune completed",
+			zap.String("command_id", cmd.ID.String()),
+			zap.String("scope", result.Scope),
+			zap.Int64("freed_mb", result.FreedMB),
+			zap.Int("volumes_removed", result.VolumesRemoved),
+			zap.Int("images_removed", result.ImagesRemoved),
+		)
+	}
+
+	repCtx, repCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if err := a.client.ReportCachePruned(repCtx, result); err != nil {
+		a.log.Warn("failed to report cache prune result", zap.String("command_id", cmd.ID.String()), zap.Error(err))
+	}
+	repCancel()
+
+	// Refresh metrics immediately so the UI shows updated cache sizes right away.
+	if ctx.Err() == nil {
+		a.sendHeartbeat(ctx)
 	}
 }
 

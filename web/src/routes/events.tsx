@@ -1,12 +1,19 @@
 import { useEffect, useMemo, useState } from "react"
 import { createFileRoute } from "@tanstack/react-router"
-import { keepPreviousData, useQuery } from "@tanstack/react-query"
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { HugeiconsIcon } from "@hugeicons/react"
-import { RefreshIcon, ViewIcon } from "@hugeicons/core-free-icons"
+import { RefreshIcon, ViewIcon, Delete02Icon } from "@hugeicons/core-free-icons"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { CategoryBarChart } from "@/components/ui/chart"
+import {
+  CategoryBarChart,
+  EventVolumeHistoryChart,
+  getEventCategoryColor,
+  getEventCategoryLabel,
+} from "@/components/ui/chart"
+import { Field, FieldLabel } from "@/components/ui/field"
+import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
   Dialog,
@@ -18,6 +25,7 @@ import {
 } from "@/components/ui/dialog"
 import { DataTable, type DataTableColumn, type SortDirection } from "@/components/data-table"
 import { StatusBadge } from "@/components/status-badge"
+import { api } from "@/lib/api"
 import { eventsQueryOptions, eventSummaryQueryOptions } from "@/lib/query"
 import { useAppSelector } from "@/lib/store"
 import type { EventRecord } from "@/lib/types"
@@ -37,7 +45,20 @@ const EVENT_WINDOW_ITEMS: Record<string, string> = {
   all: "All time",
 }
 
+const EVENT_CATEGORIES: Array<{ value: string; label: string }> = [
+  { value: "all", label: "All categories" },
+  { value: "webhook", label: "Webhooks" },
+  { value: "audit", label: "Audit Logs" },
+  { value: "runner_log", label: "Runner Logs" },
+  { value: "runner_lifecycle", label: "Runner Lifecycle" },
+  { value: "job_lifecycle", label: "Job Lifecycle" },
+  { value: "agent_lifecycle", label: "Agent Lifecycle" },
+  { value: "agent_metric", label: "Agent Metrics" },
+  { value: "system", label: "System" },
+]
+
 function EventsPage() {
+  const queryClient = useQueryClient()
   const livePolling = useAppSelector((s) => s.livePolling)
 
   const [page, setPage] = useState(1)
@@ -46,9 +67,15 @@ function EventsPage() {
   const [category, setCategory] = useState("all")
   const [severity, setSeverity] = useState("all")
   const [windowRange, setWindowRange] = useState("24h")
+  const [chartMode, setChartMode] = useState<"history" | "totals">("history")
   const [sortBy, setSortBy] = useState("occurred_at")
   const [sortDir, setSortDir] = useState<SortDirection>("desc")
   const [selectedEvent, setSelectedEvent] = useState<EventRecord | null>(null)
+
+  const [pruneOpen, setPruneOpen] = useState(false)
+  const [pruneDays, setPruneDays] = useState("30")
+  const [pruneCategory, setPruneCategory] = useState("all")
+  const [pruneSeverity, setPruneSeverity] = useState("all")
 
   const queryParams = useMemo(
     () => ({
@@ -84,15 +111,47 @@ function EventsPage() {
     }
   }, [eventsQuery.error])
 
+  const pruneMutation = useMutation({
+    mutationFn: () => {
+      const days = Math.max(1, Math.floor(Number(pruneDays) || 30))
+      return api.pruneEvents({
+        older_than_days: days,
+        category: pruneCategory !== "all" ? pruneCategory : undefined,
+        severity: pruneSeverity !== "all" ? pruneSeverity : undefined,
+      })
+    },
+    onSuccess: (res) => {
+      toast.success(`Pruned ${res.deleted.toLocaleString()} historical events`)
+      setPruneOpen(false)
+      void queryClient.invalidateQueries({ queryKey: ["events"] })
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to prune event logs")
+    },
+  })
+
   const summary = summaryQuery.data
 
-  const categoryChartData = useMemo(() => {
+  const categoryTotals = useMemo(() => {
     if (!summary?.by_category) return []
-    return Object.entries(summary.by_category).map(([cat, count]) => ({
-      category: cat.replace("_", " "),
-      value: count,
-    }))
+    return Object.entries(summary.by_category)
+      .sort((a, b) => b[1] - a[1])
+      .map(([cat, count], idx) => ({
+        raw: cat,
+        label: getEventCategoryLabel(cat),
+        color: getEventCategoryColor(cat, idx),
+        value: count,
+      }))
   }, [summary?.by_category])
+
+  const categoryChartData = useMemo(
+    () =>
+      categoryTotals.map((item) => ({
+        category: item.label,
+        value: item.value,
+      })),
+    [categoryTotals]
+  )
 
   const columns: DataTableColumn<EventRecord>[] = useMemo(
     () => [
@@ -191,7 +250,7 @@ function EventsPage() {
             Unified, high-throughput event stream across webhooks, audit logs, runner logs, and agent telemetry.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Select
             items={EVENT_WINDOW_ITEMS}
             value={windowRange}
@@ -213,6 +272,15 @@ function EventsPage() {
               <SelectItem value="all">All time</SelectItem>
             </SelectContent>
           </Select>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setPruneOpen(true)}
+          >
+            <HugeiconsIcon icon={Delete02Icon} strokeWidth={2} />
+            <span>Prune History</span>
+          </Button>
           <Button
             type="button"
             variant="outline"
@@ -287,21 +355,92 @@ function EventsPage() {
             </Card>
           </div>
 
-          {categoryChartData.length > 0 && (
+          {(categoryChartData.length > 0 || (summary.timeline?.length ?? 0) > 0) && (
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle>Event Volume by Category</CardTitle>
-                <CardDescription>
-                  Distribution across streams ({EVENT_WINDOW_ITEMS[windowRange] ?? windowRange})
-                </CardDescription>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <CardTitle>Event Volume by Category</CardTitle>
+                    <CardDescription>
+                      {chartMode === "history"
+                        ? `Historical volume over time (${EVENT_WINDOW_ITEMS[windowRange] ?? windowRange})`
+                        : `Total distribution across streams (${EVENT_WINDOW_ITEMS[windowRange] ?? windowRange})`}
+                    </CardDescription>
+                  </div>
+                  <div className="inline-flex border border-border bg-muted/40 p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setChartMode("history")}
+                      className={`px-2 py-1 transition-colors ${
+                        chartMode === "history"
+                          ? "bg-background text-foreground font-medium shadow-xs"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      Historical
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setChartMode("totals")}
+                      className={`px-2 py-1 transition-colors ${
+                        chartMode === "totals"
+                          ? "bg-background text-foreground font-medium shadow-xs"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      Totals
+                    </button>
+                  </div>
+                </div>
+                {categoryTotals.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {categoryTotals.map((item) => {
+                      const active = category === item.raw
+                      return (
+                        <button
+                          key={item.raw}
+                          type="button"
+                          onClick={() => {
+                            setPage(1)
+                            setCategory((prev) => (prev === item.raw ? "all" : item.raw))
+                          }}
+                          className={`inline-flex items-center gap-1.5 border px-2 py-0.5 text-[10px] font-mono transition-colors ${
+                            active
+                              ? "border-primary bg-primary/10 text-foreground"
+                              : "border-border bg-background/60 text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          <span
+                            className="size-2 shrink-0"
+                            style={{ backgroundColor: item.color }}
+                          />
+                          <span>{item.label}</span>
+                          <span className="font-semibold text-foreground">
+                            {item.value.toLocaleString()}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
               </CardHeader>
               <CardContent>
-                <CategoryBarChart
-                  data={categoryChartData}
-                  ariaLabel="Event volume by category bar chart"
-                  color="var(--chart-3)"
-                  height={165}
-                />
+                {chartMode === "history" ? (
+                  <EventVolumeHistoryChart
+                    timeline={summary.timeline ?? []}
+                    bucketSeconds={summary.bucket_seconds ?? 3600}
+                    selectedCategories={category !== "all" ? [category] : undefined}
+                    ariaLabel="Historical event volume by category chart"
+                    height={210}
+                  />
+                ) : (
+                  <CategoryBarChart
+                    data={categoryChartData}
+                    ariaLabel="Event volume by category bar chart"
+                    color="var(--chart-3)"
+                    height={190}
+                  />
+                )}
               </CardContent>
             </Card>
           )}
@@ -444,6 +583,106 @@ function EventsPage() {
               Close
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={pruneOpen} onOpenChange={setPruneOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Prune Historical Event Logs</DialogTitle>
+            <DialogDescription>
+              Permanently delete older events from EventStore ({summary?.driver ?? "postgres"}) to
+              reclaim database space.
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              pruneMutation.mutate()
+            }}
+            className="space-y-3 text-xs"
+          >
+            <div className="space-y-1.5">
+              <FieldLabel htmlFor="prune-days">Delete events older than (days)</FieldLabel>
+              <div className="flex flex-wrap gap-1.5">
+                {["1", "7", "30", "90"].map((d) => (
+                  <Button
+                    key={d}
+                    type="button"
+                    size="xs"
+                    variant={pruneDays === d ? "default" : "outline"}
+                    onClick={() => setPruneDays(d)}
+                  >
+                    {d}d
+                  </Button>
+                ))}
+              </div>
+              <Input
+                id="prune-days"
+                inputMode="numeric"
+                value={pruneDays}
+                onChange={(e) => setPruneDays(e.target.value)}
+                placeholder="30"
+              />
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field>
+                <FieldLabel htmlFor="prune-cat">Category Scope</FieldLabel>
+                <Select
+                  value={pruneCategory}
+                  onValueChange={(v) => setPruneCategory(v || "all")}
+                >
+                  <SelectTrigger id="prune-cat" className="h-8 w-full text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {EVENT_CATEGORIES.map((c) => (
+                      <SelectItem key={c.value} value={c.value}>
+                        {c.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="prune-sev">Severity Scope</FieldLabel>
+                <Select
+                  value={pruneSeverity}
+                  onValueChange={(v) => setPruneSeverity(v || "all")}
+                >
+                  <SelectTrigger id="prune-sev" className="h-8 w-full text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All severities</SelectItem>
+                    <SelectItem value="info">Info</SelectItem>
+                    <SelectItem value="warn">Warn</SelectItem>
+                    <SelectItem value="error">Error</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+            </div>
+
+            <p className="border border-destructive/30 bg-destructive/5 px-2.5 py-2 text-[11px] text-muted-foreground">
+              Events older than{" "}
+              <strong className="text-foreground">
+                {Math.max(1, Math.floor(Number(pruneDays) || 30))} day(s)
+              </strong>{" "}
+              matching the selected scope will be permanently removed. An audit log of this prune
+              will be retained.
+            </p>
+
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setPruneOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="destructive" disabled={pruneMutation.isPending}>
+                {pruneMutation.isPending ? "Pruning..." : "Prune Event Logs"}
+              </Button>
+            </DialogFooter>
+          </form>
         </DialogContent>
       </Dialog>
     </div>

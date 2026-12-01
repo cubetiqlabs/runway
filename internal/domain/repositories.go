@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -198,4 +199,6 @@ type AgentRepository interface {
 	ExpirePendingTasks(ctx context.Context, before time.Time) ([]AgentTask, error)
 	CountAvailableSlotsForPool(ctx context.Context, pool RunnerPool) (freeSlots int, onlineAgents int, err error)
 	FailTasksForOfflineAgents(ctx context.Context) ([]AgentTask, error)
+	SetPendingCommand(ctx context.Context, agentID uuid.UUID, cmd json.RawMessage) error
+	ClearPendingCommand(ctx context.Context, agentID uuid.UUID) error
 }
