@@ -21,10 +21,12 @@ type JobContext struct {
 }
 
 type Decision struct {
-	Action     domain.PolicyAction `json:"action"`
-	PolicyID   *uuid.UUID          `json:"policy_id,omitempty"`
-	PolicyName string              `json:"policy_name"`
-	Reason     string              `json:"reason"`
+	Action          domain.PolicyAction `json:"action"`
+	PolicyID        *uuid.UUID          `json:"policy_id,omitempty"`
+	PolicyName      string              `json:"policy_name"`
+	Reason          string              `json:"reason"`
+	MaxDownloadMbps *int                `json:"max_download_mbps,omitempty"`
+	MaxUploadMbps   *int                `json:"max_upload_mbps,omitempty"`
 }
 
 // Engine evaluates moderation policies deterministically in priority order.
@@ -94,19 +96,23 @@ func (e *Engine) Evaluate(policies []domain.ModerationPolicy, job JobContext) De
 		if p.MaxConcurrentPerRepo != nil && job.ActiveRepoJobCount >= *p.MaxConcurrentPerRepo {
 			id := p.ID
 			return Decision{
-				Action:     domain.ActionRequireApproval,
-				PolicyID:   &id,
-				PolicyName: p.Name,
-				Reason:     fmt.Sprintf("Repository %s reached concurrency cap (%d/%d) under policy %q", job.RepoFullName, job.ActiveRepoJobCount, *p.MaxConcurrentPerRepo, p.Name),
+				Action:          domain.ActionRequireApproval,
+				PolicyID:        &id,
+				PolicyName:      p.Name,
+				Reason:          fmt.Sprintf("Repository %s reached concurrency cap (%d/%d) under policy %q", job.RepoFullName, job.ActiveRepoJobCount, *p.MaxConcurrentPerRepo, p.Name),
+				MaxDownloadMbps: copyPositiveIntPtr(p.MaxDownloadMbps),
+				MaxUploadMbps:   copyPositiveIntPtr(p.MaxUploadMbps),
 			}
 		}
 
 		id := p.ID
 		return Decision{
-			Action:     p.Action,
-			PolicyID:   &id,
-			PolicyName: p.Name,
-			Reason:     fmt.Sprintf("Matched policy %q (priority %d)", p.Name, p.Priority),
+			Action:          p.Action,
+			PolicyID:        &id,
+			PolicyName:      p.Name,
+			Reason:          fmt.Sprintf("Matched policy %q (priority %d)", p.Name, p.Priority),
+			MaxDownloadMbps: copyPositiveIntPtr(p.MaxDownloadMbps),
+			MaxUploadMbps:   copyPositiveIntPtr(p.MaxUploadMbps),
 		}
 	}
 
@@ -115,6 +121,14 @@ func (e *Engine) Evaluate(policies []domain.ModerationPolicy, job JobContext) De
 		PolicyName: "default",
 		Reason:     fmt.Sprintf("No custom policy matched; applied default action %q", e.defaultAction),
 	}
+}
+
+func copyPositiveIntPtr(v *int) *int {
+	if v == nil || *v <= 0 {
+		return nil
+	}
+	c := *v
+	return &c
 }
 
 // MatchPool selects the best enabled RunnerPool whose advertised labels satisfy all of the job's requested labels.

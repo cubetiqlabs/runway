@@ -92,12 +92,18 @@ const PRUNE_SCOPE_OPTIONS = [
   {
     value: "all",
     label: "All Caches",
-    description: "Remove dormant build caches, unleased DinD layers, dangling images & BuildKit cache",
+    description:
+      "Remove dormant build/repo caches, unleased DinD layers, unused images & BuildKit cache",
   },
   {
     value: "build_cache",
     label: "Build Caches Only",
     description: "Remove dormant runway-cache-* volumes & local build cache directories",
+  },
+  {
+    value: "repo_cache",
+    label: "Repository Checkout Caches",
+    description: "Remove unleased runway-repo-* persistent git workspace volumes",
   },
   {
     value: "dind_cache",
@@ -107,7 +113,7 @@ const PRUNE_SCOPE_OPTIONS = [
   {
     value: "docker_unused",
     label: "Unused Docker Images & BuildKit",
-    description: "Prune dangling images and Docker BuildKit cache without wiping runner caches",
+    description: "Prune unused cached images and Docker BuildKit cache without wiping runner caches",
   },
 ] as const
 
@@ -692,9 +698,10 @@ function AgentDetailPage() {
         </CardHeader>
         <CardContent className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
           <div>
-            <span className="text-muted-foreground block">Build / DinD Cache</span>
+            <span className="text-muted-foreground block">Build / Repo / DinD Cache</span>
             <span className="font-mono">
               {Number(m.build_cache_size_mb ?? 0).toLocaleString()} MB /{" "}
+              {Number(m.repo_cache_size_mb ?? 0).toLocaleString()} MB /{" "}
               {Number(m.dind_cache_size_mb ?? 0).toLocaleString()} MB
             </span>
           </div>

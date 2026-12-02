@@ -97,6 +97,14 @@ func (s *ModerationService) ListPolicies(ctx context.Context, filter domain.Poli
 	return s.policyRepo.List(ctx, filter)
 }
 
+func normalizePositiveIntPtr(v *int) *int {
+	if v == nil || *v <= 0 {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
 func (s *ModerationService) CreatePolicy(ctx context.Context, p *domain.ModerationPolicy, actor *domain.User, ip string) error {
 	if strings.TrimSpace(p.Name) == "" {
 		return fmt.Errorf("%w: policy name is required", domain.ErrValidation)
@@ -106,6 +114,14 @@ func (s *ModerationService) CreatePolicy(ctx context.Context, p *domain.Moderati
 	default:
 		return fmt.Errorf("%w: invalid action %q", domain.ErrValidation, p.Action)
 	}
+	if p.MaxDownloadMbps != nil && *p.MaxDownloadMbps < 0 {
+		return fmt.Errorf("%w: max_download_mbps must be >= 0", domain.ErrValidation)
+	}
+	if p.MaxUploadMbps != nil && *p.MaxUploadMbps < 0 {
+		return fmt.Errorf("%w: max_upload_mbps must be >= 0", domain.ErrValidation)
+	}
+	p.MaxDownloadMbps = normalizePositiveIntPtr(p.MaxDownloadMbps)
+	p.MaxUploadMbps = normalizePositiveIntPtr(p.MaxUploadMbps)
 	if err := s.policyRepo.Create(ctx, p); err != nil {
 		return err
 	}
@@ -138,9 +154,17 @@ func (s *ModerationService) UpdatePolicy(ctx context.Context, p *domain.Moderati
 	existing.BranchPatterns = p.BranchPatterns
 	existing.ActorPatterns = p.ActorPatterns
 	existing.LabelPatterns = p.LabelPatterns
+	if p.MaxDownloadMbps != nil && *p.MaxDownloadMbps < 0 {
+		return fmt.Errorf("%w: max_download_mbps must be >= 0", domain.ErrValidation)
+	}
+	if p.MaxUploadMbps != nil && *p.MaxUploadMbps < 0 {
+		return fmt.Errorf("%w: max_upload_mbps must be >= 0", domain.ErrValidation)
+	}
 	existing.BlockForkPRs = p.BlockForkPRs
 	existing.MaxConcurrentPerRepo = p.MaxConcurrentPerRepo
 	existing.MaxJobDurationMin = p.MaxJobDurationMin
+	existing.MaxDownloadMbps = normalizePositiveIntPtr(p.MaxDownloadMbps)
+	existing.MaxUploadMbps = normalizePositiveIntPtr(p.MaxUploadMbps)
 
 	if err := s.policyRepo.Update(ctx, existing); err != nil {
 		return err

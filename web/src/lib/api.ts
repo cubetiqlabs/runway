@@ -177,7 +177,13 @@ export const api = {
     is_fork_pr: boolean
   }) =>
     request<{
-      decision: { action: PolicyAction; policy_name: string; reason: string }
+      decision: {
+        action: PolicyAction
+        policy_name: string
+        reason: string
+        max_download_mbps?: number | null
+        max_upload_mbps?: number | null
+      }
       matched_pool: RunnerPool | null
     }>("/api/v1/policies/simulate", {
       method: "POST",

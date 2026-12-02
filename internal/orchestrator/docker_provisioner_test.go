@@ -179,7 +179,7 @@ func TestDockerProvisionerMaybeRefreshLatest(t *testing.T) {
 	p.lastPulled["ghcr.io/cubetiqlabs/runway-runner:latest"] = time.Now().Add(-latestRefreshInterval - time.Minute)
 	p.pullMu.Unlock()
 
-	p.recordAndMaybeRefreshLatest("ghcr.io/cubetiqlabs/runway-runner:latest", false)
+	p.recordAndMaybeRefreshLatest("ghcr.io/cubetiqlabs/runway-runner:latest", false, false)
 
 	select {
 	case got := <-pulled:
@@ -190,11 +190,22 @@ func TestDockerProvisionerMaybeRefreshLatest(t *testing.T) {
 		t.Fatal("timed out waiting for background :latest refresh pull")
 	}
 
+	// ImageCacheEnabled=true must skip background :latest refresh pulls.
+	p.pullMu.Lock()
+	p.lastPulled["ghcr.io/cubetiqlabs/runway-runner:latest"] = time.Now().Add(-latestRefreshInterval - time.Minute)
+	p.pullMu.Unlock()
+	p.recordAndMaybeRefreshLatest("ghcr.io/cubetiqlabs/runway-runner:latest", false, true)
+	select {
+	case got := <-pulled:
+		t.Fatalf("unexpected pull when imageCacheEnabled=true: %s", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+
 	// Non-latest tag should not trigger a background pull.
 	p.pullMu.Lock()
 	p.lastPulled["ghcr.io/cubetiqlabs/runway-runner:v1.0.0"] = time.Now().Add(-latestRefreshInterval - time.Minute)
 	p.pullMu.Unlock()
-	p.recordAndMaybeRefreshLatest("ghcr.io/cubetiqlabs/runway-runner:v1.0.0", false)
+	p.recordAndMaybeRefreshLatest("ghcr.io/cubetiqlabs/runway-runner:v1.0.0", false, false)
 
 	select {
 	case got := <-pulled:
@@ -877,5 +888,203 @@ func TestDockerProvisionerCacheInspectAndPrune(t *testing.T) {
 	}
 	if prov.cache.IsVolumeHealed("runway-cache-r-abc") {
 		t.Fatal("expected ForgetVolume to clear healed status on removed build cache volume")
+	}
+}
+
+func TestBandwidthHelpersAndGVisorAnnotations(t *testing.T) {
+	dl, ul := ResolveEffectiveBandwidth(200, 100, 150, 0)
+	if dl != 150 || ul != 100 {
+		t.Fatalf("expected effective bandwidth (150, 100), got (%d, %d)", dl, ul)
+	}
+	dl, ul = ResolveEffectiveBandwidth(0, 50, 0, 80)
+	if dl != 0 || ul != 50 {
+		t.Fatalf("expected effective bandwidth (0, 50), got (%d, %d)", dl, ul)
+	}
+	if ann := GVisorTBFAnnotations(0); ann != nil {
+		t.Fatalf("expected nil annotations when unlimited, got %v", ann)
+	}
+	ann := GVisorTBFAnnotations(40)
+	if ann[GVisorQdiscAnnotation] != "tbf" || ann[GVisorQdiscTBFRateAnnot] != "5000000" || ann[GVisorQdiscTBFBurstAnnot] != "500000" {
+		t.Fatalf("unexpected gVisor TBF annotations: %+v", ann)
+	}
+	payload := map[string]any{
+		"HostConfig": map[string]any{
+			"Annotations": map[string]string{
+				GVisorQdiscAnnotation:      "tbf",
+				GVisorQdiscTBFRateAnnot:    "5000000",
+				GVisorQdiscTBFBurstAnnot:   "500000",
+			},
+		},
+	}
+	if !stripGVisorQdiscAnnotations(payload) {
+		t.Fatal("expected stripGVisorQdiscAnnotations to report removal")
+	}
+	hc := payload["HostConfig"].(map[string]any)
+	if _, ok := hc["Annotations"]; ok {
+		t.Fatalf("expected empty Annotations map deleted, got %v", hc["Annotations"])
+	}
+}
+
+func TestDockerProvisionerRepoAndImageCachingAndGVisorFallback(t *testing.T) {
+	creates := make([]map[string]any, 0, 6)
+	var prunedQueries []string
+	var deletedPaths []string
+	var rejectedQdiscOnce bool
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"NCPU":     8,
+				"MemTotal": int64(16) * 1024 * 1024 * 1024,
+				"Runtimes": map[string]any{"runc": map[string]any{}, "runsc": map[string]any{}},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/volumes/"):
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/volumes/create":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{"Name": body["Name"]})
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			name := r.URL.Query().Get("name")
+			if strings.HasPrefix(name, "runner-gvisor-") && !rejectedQdiscOnce {
+				hc := body["HostConfig"].(map[string]any)
+				if _, ok := hc["Annotations"]; ok {
+					rejectedQdiscOnce = true
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"message":"unknown annotation dev.gvisor.flag.qdisc"}`))
+					return
+				}
+			}
+			creates = append(creates, body)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"Id":"cid-` + name + `"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/wait"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"StatusCode": 0})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"NetworkSettings": map[string]any{
+					"IPAddress":  "172.17.0.5",
+					"SandboxKey": "",
+					"Networks":   map[string]any{"bridge": map[string]any{"IPAddress": "172.17.0.5"}},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/images/prune":
+			prunedQueries = append(prunedQueries, r.URL.RawQuery)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ImagesDeleted": []any{map[string]any{"Deleted": "sha256:img"}}, "SpaceReclaimed": int64(10 * 1024 * 1024)})
+		case r.Method == http.MethodPost && r.URL.Path == "/build/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"SpaceReclaimed": int64(0)})
+		case r.Method == http.MethodGet && r.URL.Path == "/system/df":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Volumes": []map[string]any{
+					{"Name": "runway-repo-r-leased-0", "UsageData": map[string]any{"Size": int64(50 * 1024 * 1024)}},
+					{"Name": "runway-repo-r-idle-0", "UsageData": map[string]any{"Size": int64(30 * 1024 * 1024)}},
+				},
+			})
+		case r.Method == http.MethodDelete:
+			deletedPaths = append(deletedPaths, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Fatalf("unexpected docker request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer ts.Close()
+
+	prov := NewDockerProvisionerWithOptions(ts.URL, DockerOptions{
+		IsolatedDinD:   true,
+		SandboxRuntime: "gvisor",
+		CacheEnabled:   true,
+	})
+
+	// Trusted branch with RepoCacheEnabled + ImageCacheEnabled + bandwidth limits.
+	res, err := prov.Provision(context.Background(), ProvisionRequest{
+		RunnerID:         uuid.New(),
+		RunnerName:       "runner-gvisor-repo",
+		EncodedJITConfig: "jit",
+		RepoFullName:     "cubetiqlabs/cubis-gh",
+		IsForkPR:         false,
+		MaxDownloadMbps:  200,
+		MaxUploadMbps:    100,
+		Pool: domain.RunnerPool{
+			Slug:              "fast-4",
+			VCPU:              4,
+			MemoryMB:          4096,
+			BuildProfile:      "fast",
+			CacheEnabled:      true,
+			CacheScope:        "repo",
+			RepoCacheEnabled:  true,
+			ImageCacheEnabled: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Provision failed: %v", err)
+	}
+	if !rejectedQdiscOnce {
+		t.Fatal("expected initial create with gVisor qdisc annotations to retry without them when rejected")
+	}
+	if !strings.Contains(res.ProviderRef, "r=runway-repo-") {
+		t.Fatalf("expected repo cache slot volume in ProviderRef, got %q", res.ProviderRef)
+	}
+	if !strings.Contains(res.ProviderRef, "d=runway-dind-cache-") {
+		t.Fatalf("expected DinD cache volume on fast pool with ImageCacheEnabled, got %q", res.ProviderRef)
+	}
+
+	// Verify Terminate releases repo & dind leases without deleting cache volumes.
+	if err := prov.Terminate(context.Background(), res.ProviderRef); err != nil {
+		t.Fatalf("Terminate failed: %v", err)
+	}
+	for _, dp := range deletedPaths {
+		if strings.Contains(dp, "runway-repo-") || strings.Contains(dp, "runway-dind-cache-") {
+			t.Fatalf("Terminate must preserve repo/dind cache volumes, deleted %s", dp)
+		}
+	}
+
+	// Fork PR must skip repo cache volume even when RepoCacheEnabled is true.
+	resFork, err := prov.Provision(context.Background(), ProvisionRequest{
+		RunnerID:         uuid.New(),
+		RunnerName:       "runner-fork-norepo",
+		EncodedJITConfig: "jit",
+		RepoFullName:     "cubetiqlabs/cubis-gh",
+		IsForkPR:         true,
+		Pool: domain.RunnerPool{
+			Slug:              "fast-4",
+			VCPU:              2,
+			MemoryMB:          2048,
+			BuildProfile:      "fast",
+			CacheEnabled:      true,
+			CacheScope:        "repo",
+			RepoCacheEnabled:  true,
+			ImageCacheEnabled: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Fork Provision failed: %v", err)
+	}
+	if strings.Contains(resFork.ProviderRef, "r=runway-repo-") {
+		t.Fatalf("fork PR must never mount writable repo cache volume, got %q", resFork.ProviderRef)
+	}
+
+	// Verify PruneCache("repo_cache") skips leased repo slots and removes unleased ones.
+	leasedRepo, _ := prov.cache.AcquireRepoCacheSlot("r-leased")
+	defer prov.cache.ReleaseRepoCacheSlot(leasedRepo)
+	deletedPaths = nil
+	rep, err := prov.PruneCache(context.Background(), "repo_cache")
+	if err != nil {
+		t.Fatalf("PruneCache repo_cache failed: %v", err)
+	}
+	if rep.VolumesRemoved != 1 || rep.FreedMB != 30 {
+		t.Fatalf("expected 1 idle repo volume (30 MB) pruned, got %+v", rep)
+	}
+	// Verify docker_unused uses dangling=false so tagged cached images can be pruned.
+	if _, err := prov.PruneCache(context.Background(), "docker_unused"); err != nil {
+		t.Fatalf("PruneCache docker_unused failed: %v", err)
+	}
+	if len(prunedQueries) == 0 || !strings.Contains(prunedQueries[0], "false") {
+		t.Fatalf("expected pruneDockerImages query to include dangling=false, got %v", prunedQueries)
 	}
 }

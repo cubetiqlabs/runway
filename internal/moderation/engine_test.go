@@ -170,3 +170,68 @@ func TestMatchPoolGitHubSemantics(t *testing.T) {
 		t.Fatalf("matching installation: expected runway-org-4vcpu, got %+v", got)
 	}
 }
+
+func TestEngineBandwidthPropagation(t *testing.T) {
+	eng := NewEngine("allow")
+	dl := 250
+	ul := 80
+	zero := 0
+	conc := 1
+
+	pAllow := domain.ModerationPolicy{
+		ID:              uuid.New(),
+		Name:            "Allow With Bandwidth Cap",
+		Priority:        10,
+		Enabled:         true,
+		Action:          domain.ActionAllow,
+		RepoPatterns:    []string{"cubetiqlabs/*"},
+		MaxDownloadMbps: &dl,
+		MaxUploadMbps:   &ul,
+	}
+	decAllow := eng.Evaluate([]domain.ModerationPolicy{pAllow}, JobContext{
+		RepoFullName: "cubetiqlabs/runway",
+		HeadBranch:   "main",
+		Actor:        "octocat",
+	})
+	if decAllow.Action != domain.ActionAllow {
+		t.Fatalf("expected allow, got %s", decAllow.Action)
+	}
+	if decAllow.MaxDownloadMbps == nil || *decAllow.MaxDownloadMbps != 250 {
+		t.Fatalf("expected MaxDownloadMbps=250, got %+v", decAllow.MaxDownloadMbps)
+	}
+	if decAllow.MaxUploadMbps == nil || *decAllow.MaxUploadMbps != 80 {
+		t.Fatalf("expected MaxUploadMbps=80, got %+v", decAllow.MaxUploadMbps)
+	}
+
+	pCap := domain.ModerationPolicy{
+		ID:                   uuid.New(),
+		Name:                 "Concurrency Cap + BW",
+		Priority:             20,
+		Enabled:              true,
+		Action:               domain.ActionAllow,
+		RepoPatterns:         []string{"other/*"},
+		MaxConcurrentPerRepo: &conc,
+		MaxDownloadMbps:      &zero,
+		MaxUploadMbps:        &ul,
+	}
+	decCap := eng.Evaluate([]domain.ModerationPolicy{pAllow, pCap}, JobContext{
+		RepoFullName:       "other/app",
+		ActiveRepoJobCount: 1,
+	})
+	if decCap.Action != domain.ActionRequireApproval {
+		t.Fatalf("expected require_approval, got %s", decCap.Action)
+	}
+	if decCap.MaxDownloadMbps != nil {
+		t.Fatalf("expected non-positive MaxDownloadMbps ignored (nil), got %v", *decCap.MaxDownloadMbps)
+	}
+	if decCap.MaxUploadMbps == nil || *decCap.MaxUploadMbps != 80 {
+		t.Fatalf("expected MaxUploadMbps=80 on concurrency-capped match, got %+v", decCap.MaxUploadMbps)
+	}
+
+	decDefault := eng.Evaluate([]domain.ModerationPolicy{pAllow, pCap}, JobContext{
+		RepoFullName: "unmatched/repo",
+	})
+	if decDefault.MaxDownloadMbps != nil || decDefault.MaxUploadMbps != nil {
+		t.Fatalf("expected nil bandwidth caps when default policy applies, got dl=%v ul=%v", decDefault.MaxDownloadMbps, decDefault.MaxUploadMbps)
+	}
+}

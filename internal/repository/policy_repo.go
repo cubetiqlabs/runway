@@ -33,6 +33,8 @@ func policyToModel(p *domain.ModerationPolicy) ModerationPolicyModel {
 		BlockForkPRs:         p.BlockForkPRs,
 		MaxConcurrentPerRepo: p.MaxConcurrentPerRepo,
 		MaxJobDurationMin:    p.MaxJobDurationMin,
+		MaxDownloadMbps:      p.MaxDownloadMbps,
+		MaxUploadMbps:        p.MaxUploadMbps,
 	}
 }
 
@@ -58,7 +60,7 @@ func (r *PolicyRepo) Update(ctx context.Context, p *domain.ModerationPolicy) err
 		Select(
 			"installation_id", "name", "description", "priority", "enabled", "action",
 			"repo_patterns", "branch_patterns", "actor_patterns", "label_patterns",
-			"block_fork_prs", "max_concurrent_per_repo", "max_job_duration_min",
+			"block_fork_prs", "max_concurrent_per_repo", "max_job_duration_min", "max_download_mbps", "max_upload_mbps",
 		).
 		Updates(&m)
 	if res.Error != nil {

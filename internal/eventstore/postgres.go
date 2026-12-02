@@ -520,6 +520,7 @@ func parseMetricPoint(ts time.Time, raw []byte) domain.AgentMetricPoint {
 		CacheMissCount     int64   `json:"cache_miss_count"`
 		CacheSizeMB        int64   `json:"cache_size_mb"`
 		BuildCacheSizeMB   int64   `json:"build_cache_size_mb"`
+		RepoCacheSizeMB    int64   `json:"repo_cache_size_mb"`
 		DinDCacheSizeMB    int64   `json:"dind_cache_size_mb"`
 		DockerImagesMB     int64   `json:"docker_images_mb"`
 		CacheHitRate       float64 `json:"cache_hit_rate"`
@@ -541,6 +542,7 @@ func parseMetricPoint(ts time.Time, raw []byte) domain.AgentMetricPoint {
 		CacheMissCount:     p.CacheMissCount,
 		CacheSizeMB:        p.CacheSizeMB,
 		BuildCacheSizeMB:   p.BuildCacheSizeMB,
+		RepoCacheSizeMB:    p.RepoCacheSizeMB,
 		DinDCacheSizeMB:    p.DinDCacheSizeMB,
 		DockerImagesMB:     p.DockerImagesMB,
 		CacheHitRate:       hitRate,

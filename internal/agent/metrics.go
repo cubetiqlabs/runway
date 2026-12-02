@@ -13,6 +13,7 @@ import (
 // CacheUsageReport summarizes build cache, DinD cache, and container/image footprint on an agent host.
 type CacheUsageReport struct {
 	BuildCacheMB       int64
+	RepoCacheMB        int64
 	DinDCacheMB        int64
 	DockerImagesMB     int64
 	DockerBuildCacheMB int64
@@ -70,8 +71,10 @@ func (m *MetricsCollector) Collect(
 	}
 
 	localBuildMB := quickDirSizeMB(m.cacheDir, 2000)
+	localRepoMB := quickDirSizeMB(filepath.Join(m.workDir, "repo-cache"), 2000)
 	buildCacheMB := cacheUsage.BuildCacheMB + localBuildMB
-	totalCacheMB := buildCacheMB + cacheUsage.DinDCacheMB + cacheUsage.DockerBuildCacheMB
+	repoCacheMB := cacheUsage.RepoCacheMB + localRepoMB
+	totalCacheMB := buildCacheMB + repoCacheMB + cacheUsage.DinDCacheMB + cacheUsage.DockerBuildCacheMB
 
 	snap := domain.AgentMetricsSnapshot{
 		UptimeSec:               int64(time.Since(m.startedAt).Seconds()),
@@ -81,6 +84,7 @@ func (m *MetricsCollector) Collect(
 		CacheMissCount:          cacheMisses,
 		CacheSizeMB:             totalCacheMB,
 		BuildCacheSizeMB:        buildCacheMB,
+		RepoCacheSizeMB:         repoCacheMB,
 		DinDCacheSizeMB:         cacheUsage.DinDCacheMB,
 		DockerImagesMB:          cacheUsage.DockerImagesMB,
 		DockerBuildCacheMB:      cacheUsage.DockerBuildCacheMB,

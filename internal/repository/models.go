@@ -165,11 +165,13 @@ type RunnerPoolModel struct {
 	RunnerGroupID  int64              `gorm:"type:bigint;not null;default:1"`
 	Provider       string             `gorm:"type:text;not null;default:'simulated'"`
 	ContainerImage string             `gorm:"type:text;not null;default:'ghcr.io/cubetiqlabs/runway-runner:latest'"`
-	BuildProfile   string             `gorm:"type:text;not null;default:'standard'"`
-	CacheEnabled   bool               `gorm:"not null;default:true"`
-	CacheScope     string             `gorm:"type:text;not null;default:'repo'"`
-	CacheMaxGB     int                `gorm:"column:cache_max_gb;not null;default:20"`
-	SandboxMode    string             `gorm:"type:text;not null;default:'auto'"`
+	BuildProfile      string             `gorm:"type:text;not null;default:'standard'"`
+	CacheEnabled      bool               `gorm:"not null;default:true"`
+	CacheScope        string             `gorm:"type:text;not null;default:'repo'"`
+	CacheMaxGB        int                `gorm:"column:cache_max_gb;not null;default:20"`
+	RepoCacheEnabled  bool               `gorm:"column:repo_cache_enabled;not null;default:false"`
+	ImageCacheEnabled bool               `gorm:"column:image_cache_enabled;not null;default:true"`
+	SandboxMode       string             `gorm:"type:text;not null;default:'auto'"`
 	Enabled        bool               `gorm:"index;not null;default:true"`
 	CreatedAt      time.Time          `gorm:"not null;default:now()"`
 	UpdatedAt      time.Time          `gorm:"not null;default:now()"`
@@ -196,11 +198,13 @@ func (m RunnerPoolModel) toDomain() domain.RunnerPool {
 		RunnerGroupID:  m.RunnerGroupID,
 		Provider:       m.Provider,
 		ContainerImage: m.ContainerImage,
-		BuildProfile:   m.BuildProfile,
-		CacheEnabled:   m.CacheEnabled,
-		CacheScope:     m.CacheScope,
-		CacheMaxGB:     m.CacheMaxGB,
-		SandboxMode:    m.SandboxMode,
+		BuildProfile:      m.BuildProfile,
+		CacheEnabled:      m.CacheEnabled,
+		CacheScope:        m.CacheScope,
+		CacheMaxGB:        m.CacheMaxGB,
+		RepoCacheEnabled:  m.RepoCacheEnabled,
+		ImageCacheEnabled: m.ImageCacheEnabled,
+		SandboxMode:       m.SandboxMode,
 		Enabled:        m.Enabled,
 		CreatedAt:      m.CreatedAt,
 		UpdatedAt:      m.UpdatedAt,
@@ -223,6 +227,8 @@ type ModerationPolicyModel struct {
 	BlockForkPRs         bool               `gorm:"column:block_fork_prs;not null;default:false"`
 	MaxConcurrentPerRepo *int
 	MaxJobDurationMin    *int
+	MaxDownloadMbps      *int      `gorm:"column:max_download_mbps"`
+	MaxUploadMbps        *int      `gorm:"column:max_upload_mbps"`
 	CreatedAt            time.Time `gorm:"index:idx_policy_eval,priority:3;not null;default:now()"`
 	UpdatedAt            time.Time `gorm:"not null;default:now()"`
 }
@@ -245,6 +251,8 @@ func (m ModerationPolicyModel) toDomain() domain.ModerationPolicy {
 		BlockForkPRs:         m.BlockForkPRs,
 		MaxConcurrentPerRepo: m.MaxConcurrentPerRepo,
 		MaxJobDurationMin:    m.MaxJobDurationMin,
+		MaxDownloadMbps:      m.MaxDownloadMbps,
+		MaxUploadMbps:        m.MaxUploadMbps,
 		CreatedAt:            m.CreatedAt,
 		UpdatedAt:            m.UpdatedAt,
 	}
@@ -320,6 +328,8 @@ type WorkflowJobModel struct {
 	ModerationReason   string                 `gorm:"type:text;not null;default:''"`
 	ModeratedBy        *uuid.UUID             `gorm:"type:uuid"`
 	Moderator          *UserModel             `gorm:"foreignKey:ModeratedBy;references:ID;constraint:OnDelete:SET NULL"`
+	MaxDownloadMbps    *int                   `gorm:"column:max_download_mbps"`
+	MaxUploadMbps      *int                   `gorm:"column:max_upload_mbps"`
 	AssignedRunnerID   *uuid.UUID             `gorm:"type:uuid"`
 	AssignedRunner     *RunnerModel           `gorm:"foreignKey:AssignedRunnerID;references:ID;constraint:OnDelete:SET NULL"`
 	AssignedRunnerName string                 `gorm:"->;-:migration"`
@@ -355,6 +365,8 @@ func (m WorkflowJobModel) toDomain() domain.WorkflowJob {
 		ModerationDecision: m.ModerationDecision,
 		ModerationReason:   m.ModerationReason,
 		ModeratedBy:        m.ModeratedBy,
+		MaxDownloadMbps:    m.MaxDownloadMbps,
+		MaxUploadMbps:      m.MaxUploadMbps,
 		AssignedRunnerID:   m.AssignedRunnerID,
 		AssignedRunnerName: m.AssignedRunnerName,
 		QueuedAt:           m.QueuedAt,
@@ -503,6 +515,10 @@ type AgentTaskModel struct {
 	BuildProfile              string            `gorm:"type:text;not null;default:'standard'"`
 	CacheEnabled              bool              `gorm:"not null;default:true"`
 	CacheScope                string            `gorm:"type:text;not null;default:'repo'"`
+	RepoCacheEnabled          bool              `gorm:"column:repo_cache_enabled;not null;default:false"`
+	ImageCacheEnabled         bool              `gorm:"column:image_cache_enabled;not null;default:true"`
+	MaxDownloadMbps           int               `gorm:"column:max_download_mbps;not null;default:0"`
+	MaxUploadMbps             int               `gorm:"column:max_upload_mbps;not null;default:0"`
 	SandboxMode               string            `gorm:"type:text;not null;default:'auto'"`
 	EncodedJITConfigEncrypted []byte            `gorm:"column:encoded_jit_config_encrypted;type:bytea"`
 	Status                    string            `gorm:"type:text;index;not null;default:'pending'"`
@@ -536,6 +552,10 @@ func (m AgentTaskModel) toDomain() domain.AgentTask {
 		BuildProfile:              m.BuildProfile,
 		CacheEnabled:              m.CacheEnabled,
 		CacheScope:                m.CacheScope,
+		RepoCacheEnabled:          m.RepoCacheEnabled,
+		ImageCacheEnabled:         m.ImageCacheEnabled,
+		MaxDownloadMbps:           m.MaxDownloadMbps,
+		MaxUploadMbps:             m.MaxUploadMbps,
 		SandboxMode:               m.SandboxMode,
 		EncodedJITConfigEncrypted: m.EncodedJITConfigEncrypted,
 		Status:                    domain.AgentTaskStatus(m.Status),

@@ -49,11 +49,15 @@ type TaskPayload struct {
 	VCPU             int       `json:"vcpu"`
 	MemoryMB         int       `json:"memory_mb"`
 	IsForkPR         bool      `json:"is_fork_pr"`
-	BuildProfile     string    `json:"build_profile"`
-	CacheEnabled     bool      `json:"cache_enabled"`
-	CacheScope       string    `json:"cache_scope"`
-	SandboxMode      string    `json:"sandbox_mode"`
-	EncodedJITConfig string    `json:"encoded_jit_config"`
+	BuildProfile      string   `json:"build_profile"`
+	CacheEnabled      bool     `json:"cache_enabled"`
+	CacheScope        string   `json:"cache_scope"`
+	RepoCacheEnabled  bool     `json:"repo_cache_enabled"`
+	ImageCacheEnabled bool     `json:"image_cache_enabled"`
+	MaxDownloadMbps   int      `json:"max_download_mbps,omitempty"`
+	MaxUploadMbps     int      `json:"max_upload_mbps,omitempty"`
+	SandboxMode       string   `json:"sandbox_mode"`
+	EncodedJITConfig  string   `json:"encoded_jit_config"`
 }
 
 type Client struct {

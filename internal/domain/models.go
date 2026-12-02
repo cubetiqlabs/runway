@@ -80,11 +80,13 @@ type RunnerPool struct {
 	RunnerGroupID  int64     `json:"runner_group_id"`
 	Provider       string    `json:"provider"`
 	ContainerImage string    `json:"container_image"`
-	BuildProfile   string    `json:"build_profile"`
-	CacheEnabled   bool      `json:"cache_enabled"`
-	CacheScope     string    `json:"cache_scope"`
-	CacheMaxGB     int       `json:"cache_max_gb"`
-	SandboxMode    string    `json:"sandbox_mode"`
+	BuildProfile      string    `json:"build_profile"`
+	CacheEnabled      bool      `json:"cache_enabled"`
+	CacheScope        string    `json:"cache_scope"`
+	CacheMaxGB        int       `json:"cache_max_gb"`
+	RepoCacheEnabled  bool      `json:"repo_cache_enabled"`
+	ImageCacheEnabled bool      `json:"image_cache_enabled"`
+	SandboxMode       string    `json:"sandbox_mode"`
 	Enabled        bool      `json:"enabled"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
@@ -143,6 +145,8 @@ type ModerationPolicy struct {
 	BlockForkPRs         bool         `json:"block_fork_prs"`
 	MaxConcurrentPerRepo *int         `json:"max_concurrent_per_repo,omitempty"`
 	MaxJobDurationMin    *int         `json:"max_job_duration_min,omitempty"`
+	MaxDownloadMbps      *int         `json:"max_download_mbps,omitempty"`
+	MaxUploadMbps        *int         `json:"max_upload_mbps,omitempty"`
 	CreatedAt            time.Time    `json:"created_at"`
 	UpdatedAt            time.Time    `json:"updated_at"`
 }
@@ -181,6 +185,8 @@ type WorkflowJob struct {
 	ModerationDecision string     `json:"moderation_decision"`
 	ModerationReason   string     `json:"moderation_reason"`
 	ModeratedBy        *uuid.UUID `json:"moderated_by,omitempty"`
+	MaxDownloadMbps    *int       `json:"max_download_mbps,omitempty"`
+	MaxUploadMbps      *int       `json:"max_upload_mbps,omitempty"`
 	AssignedRunnerID   *uuid.UUID `json:"assigned_runner_id,omitempty"`
 	AssignedRunnerName string     `json:"assigned_runner_name,omitempty"`
 	QueuedAt           time.Time  `json:"queued_at"`
@@ -274,6 +280,7 @@ type AgentMetricsSnapshot struct {
 	CacheMissCount          int64      `json:"cache_miss_count"`
 	CacheSizeMB             int64      `json:"cache_size_mb"`
 	BuildCacheSizeMB        int64      `json:"build_cache_size_mb"`
+	RepoCacheSizeMB         int64      `json:"repo_cache_size_mb"`
 	DinDCacheSizeMB         int64      `json:"dind_cache_size_mb"`
 	DockerImagesMB          int64      `json:"docker_images_mb"`
 	DockerBuildCacheMB      int64      `json:"docker_build_cache_mb"`
@@ -331,6 +338,7 @@ type AgentMetricPoint struct {
 	CacheMissCount     int64     `json:"cache_miss_count"`
 	CacheSizeMB        int64     `json:"cache_size_mb"`
 	BuildCacheSizeMB   int64     `json:"build_cache_size_mb"`
+	RepoCacheSizeMB    int64     `json:"repo_cache_size_mb"`
 	DinDCacheSizeMB    int64     `json:"dind_cache_size_mb"`
 	DockerImagesMB     int64     `json:"docker_images_mb"`
 	CacheHitRate       float64   `json:"cache_hit_rate"`
@@ -400,6 +408,10 @@ type AgentTask struct {
 	BuildProfile              string          `json:"build_profile"`
 	CacheEnabled              bool            `json:"cache_enabled"`
 	CacheScope                string          `json:"cache_scope"`
+	RepoCacheEnabled          bool            `json:"repo_cache_enabled"`
+	ImageCacheEnabled         bool            `json:"image_cache_enabled"`
+	MaxDownloadMbps           int             `json:"max_download_mbps,omitempty"`
+	MaxUploadMbps             int             `json:"max_upload_mbps,omitempty"`
 	SandboxMode               string          `json:"sandbox_mode"`
 	EncodedJITConfigEncrypted []byte          `json:"-"`
 	Status                    AgentTaskStatus `json:"status"`
