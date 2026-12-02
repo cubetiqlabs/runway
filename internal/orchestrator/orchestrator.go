@@ -24,6 +24,8 @@ type ProvisionRequest struct {
 	GitHubJobID      int64
 	RepoFullName     string
 	IsForkPR         bool
+	MaxDownloadMbps  int
+	MaxUploadMbps    int
 }
 
 type ProvisionResult struct {
@@ -478,6 +480,14 @@ func (o *Orchestrator) handleTask(ctx context.Context, workerID int, task dispat
 		}
 	}
 
+	var maxDownloadMbps, maxUploadMbps int
+	if task.job.MaxDownloadMbps != nil && *task.job.MaxDownloadMbps > 0 {
+		maxDownloadMbps = *task.job.MaxDownloadMbps
+	}
+	if task.job.MaxUploadMbps != nil && *task.job.MaxUploadMbps > 0 {
+		maxUploadMbps = *task.job.MaxUploadMbps
+	}
+
 	res, err := prov.Provision(provCtx, ProvisionRequest{
 		RunnerID:         rn.ID,
 		JobID:            task.job.ID,
@@ -487,6 +497,8 @@ func (o *Orchestrator) handleTask(ctx context.Context, workerID int, task dispat
 		GitHubJobID:      task.job.GitHubJobID,
 		RepoFullName:     task.job.RepoFullName,
 		IsForkPR:         task.job.IsForkPR,
+		MaxDownloadMbps:  maxDownloadMbps,
+		MaxUploadMbps:    maxUploadMbps,
 	})
 	if err != nil {
 		o.log.Error("runner provisioning failed", zap.String("runner", runnerName), zap.Error(err))

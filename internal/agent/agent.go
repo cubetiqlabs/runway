@@ -57,11 +57,12 @@ type Agent struct {
 	cancelMu sync.Mutex
 	cancels  map[uuid.UUID]context.CancelFunc
 
-	pruneMu          sync.Mutex
-	inFlightPruneID  uuid.UUID
-	lastPruneID      uuid.UUID
-	lastPruneAt      *time.Time
-	lastPruneFreedMB int64
+	pruneMu               sync.Mutex
+	inFlightPruneID       uuid.UUID
+	lastPruneID           uuid.UUID
+	lastPruneAt           *time.Time
+	lastPruneFreedMB      int64
+	pruneOnDrainTriggered atomic.Bool
 
 	pollNowCh       chan struct{}
 	updateRestartCh chan string
@@ -388,7 +389,13 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 		if !a.draining.Swap(true) {
 			a.log.Info("agent marked draining by control plane; pausing new task claims", zap.String("status", res.Status))
 		}
+		if a.cfg.PruneOnDrain && a.activeCount.Load() == 0 && (res.Status == "drained" || res.PruneCache == nil) {
+			if a.pruneOnDrainTriggered.CompareAndSwap(false, true) {
+				go a.handleDrainCachePrune(ctx)
+			}
+		}
 	case "online":
+		a.pruneOnDrainTriggered.Store(false)
 		if a.draining.Swap(false) {
 			a.log.Info("agent resumed by control plane; accepting new task claims")
 			select {
@@ -485,6 +492,40 @@ func (a *Agent) handlePruneCacheCommand(ctx context.Context, cmd domain.AgentCac
 	if ctx.Err() == nil {
 		a.sendHeartbeat(ctx)
 	}
+}
+
+func (a *Agent) handleDrainCachePrune(ctx context.Context) {
+	pruner, ok := a.executor.(CachePruner)
+	if !ok {
+		return
+	}
+	a.log.Info("agent drain complete; pruning cached images and dormant DinD layer caches")
+	pruneCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	var totalFreed int64
+	var totalVols, totalImgs int
+	for _, scope := range []string{"dind_cache", "docker_unused"} {
+		rep, err := pruner.PruneCache(pruneCtx, scope)
+		totalFreed += rep.FreedMB
+		totalVols += rep.VolumesRemoved
+		totalImgs += rep.ImagesRemoved
+		if err != nil {
+			a.log.Warn("drain cache prune failed", zap.String("scope", scope), zap.Error(err))
+		}
+	}
+	if totalFreed > 0 || totalVols > 0 || totalImgs > 0 {
+		now := time.Now().UTC()
+		a.pruneMu.Lock()
+		a.lastPruneAt = &now
+		a.lastPruneFreedMB = totalFreed
+		a.pruneMu.Unlock()
+	}
+	a.log.Info("agent drain cache prune finished",
+		zap.Int64("freed_mb", totalFreed),
+		zap.Int("volumes_removed", totalVols),
+		zap.Int("images_removed", totalImgs),
+	)
 }
 
 func (a *Agent) autoUpdateLoop(ctx context.Context, cancelLoop context.CancelFunc) {

@@ -95,6 +95,8 @@ const poolFormSchema = z.object({
   cache_enabled: z.boolean(),
   cache_scope: z.enum(["repo", "pool", "none"]),
   cache_max_gb: z.string(),
+  repo_cache_enabled: z.boolean(),
+  image_cache_enabled: z.boolean(),
   sandbox_mode: z.string(),
   enabled: z.boolean(),
 })
@@ -119,6 +121,8 @@ const EMPTY_FORM: PoolFormValues = {
   cache_enabled: true,
   cache_scope: "repo",
   cache_max_gb: "20",
+  repo_cache_enabled: false,
+  image_cache_enabled: true,
   sandbox_mode: "auto",
   enabled: true,
 }
@@ -143,6 +147,8 @@ function poolToFormValues(p: RunnerPool | null): PoolFormValues {
     cache_enabled: p.cache_enabled ?? true,
     cache_scope: (p.cache_scope || "repo") as "repo" | "pool" | "none",
     cache_max_gb: String(p.cache_max_gb ?? 20),
+    repo_cache_enabled: p.repo_cache_enabled ?? false,
+    image_cache_enabled: p.image_cache_enabled ?? true,
     sandbox_mode: p.sandbox_mode || "auto",
     enabled: p.enabled ?? true,
   }
@@ -308,6 +314,8 @@ function PoolsPage() {
                     <span className="text-muted-foreground block">Cache</span>
                     <span className="font-medium capitalize">
                       {p.cache_enabled ? `${p.cache_scope} (${p.cache_max_gb || 20}GB)` : "Off"}
+                      {p.cache_enabled && p.repo_cache_enabled ? " · Repo" : ""}
+                      {p.image_cache_enabled ? " · Img" : ""}
                     </span>
                   </div>
                   <div>
@@ -411,6 +419,8 @@ function PoolsPage() {
                   cache_enabled: value.cache_enabled,
                   cache_scope: value.cache_scope as CacheScope,
                   cache_max_gb: Number(value.cache_max_gb) || 20,
+                  repo_cache_enabled: value.repo_cache_enabled,
+                  image_cache_enabled: value.image_cache_enabled,
                   sandbox_mode: value.sandbox_mode,
                   enabled: value.enabled,
                 }
@@ -752,6 +762,43 @@ function PoolFormBody({
                       onChange={(e) => field.handleChange(e.target.value)}
                     />
                   </Field>
+                )}
+              </form.Field>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <form.Field name="repo_cache_enabled">
+                {(field) => (
+                  <div className="flex items-center justify-between border border-border px-3 py-2">
+                    <div>
+                      <FieldLabel htmlFor="pool-repo-cache-enabled">Cache Git Repository</FieldLabel>
+                      <p className="text-[11px] text-muted-foreground">
+                        Reuse repository checkout volume via git fetch/checkout (trusted branches only).
+                      </p>
+                    </div>
+                    <Switch
+                      id="pool-repo-cache-enabled"
+                      checked={field.state.value}
+                      onCheckedChange={(checked) => field.handleChange(checked)}
+                    />
+                  </div>
+                )}
+              </form.Field>
+              <form.Field name="image_cache_enabled">
+                {(field) => (
+                  <div className="flex items-center justify-between border border-border px-3 py-2">
+                    <div>
+                      <FieldLabel htmlFor="pool-image-cache-enabled">Cache Container Images</FieldLabel>
+                      <p className="text-[11px] text-muted-foreground">
+                        Keep runner &amp; DinD layer images warm until explicit prune or drain.
+                      </p>
+                    </div>
+                    <Switch
+                      id="pool-image-cache-enabled"
+                      checked={field.state.value}
+                      onCheckedChange={(checked) => field.handleChange(checked)}
+                    />
+                  </div>
                 )}
               </form.Field>
             </div>

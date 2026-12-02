@@ -24,7 +24,7 @@ const jobSelectCols = `
 	j.workflow_name, j.job_name, j.head_branch, j.head_sha, j.actor, j.is_fork_pr,
 	j.labels, j.status, j.conclusion, j.matched_pool_id, COALESCE(p.name, '') AS matched_pool_name,
 	j.matched_policy_id, COALESCE(mp.name, '') AS matched_policy_name, j.moderation_decision, j.moderation_reason,
-	j.moderated_by, j.assigned_runner_id, COALESCE(rn.name, '') AS assigned_runner_name,
+	j.moderated_by, j.max_download_mbps, j.max_upload_mbps, j.assigned_runner_id, COALESCE(rn.name, '') AS assigned_runner_name,
 	j.queued_at, j.started_at, j.completed_at, j.created_at, j.updated_at
 `
 
@@ -56,6 +56,8 @@ func (r *JobRepo) UpsertFromWebhook(ctx context.Context, j *domain.WorkflowJob) 
 		MatchedPolicyID:    j.MatchedPolicyID,
 		ModerationDecision: j.ModerationDecision,
 		ModerationReason:   j.ModerationReason,
+		MaxDownloadMbps:    j.MaxDownloadMbps,
+		MaxUploadMbps:      j.MaxUploadMbps,
 		AssignedRunnerID:   j.AssignedRunnerID,
 		QueuedAt:           j.QueuedAt,
 		StartedAt:          j.StartedAt,
@@ -75,6 +77,8 @@ func (r *JobRepo) UpsertFromWebhook(ctx context.Context, j *domain.WorkflowJob) 
 			"matched_policy_id":   gorm.Expr("COALESCE(EXCLUDED.matched_policy_id, workflow_jobs.matched_policy_id)"),
 			"moderation_decision": gorm.Expr("EXCLUDED.moderation_decision"),
 			"moderation_reason":   gorm.Expr("CASE WHEN EXCLUDED.moderation_reason <> '' THEN EXCLUDED.moderation_reason ELSE workflow_jobs.moderation_reason END"),
+			"max_download_mbps":   gorm.Expr("COALESCE(EXCLUDED.max_download_mbps, workflow_jobs.max_download_mbps)"),
+			"max_upload_mbps":     gorm.Expr("COALESCE(EXCLUDED.max_upload_mbps, workflow_jobs.max_upload_mbps)"),
 			"assigned_runner_id":  gorm.Expr("COALESCE(EXCLUDED.assigned_runner_id, workflow_jobs.assigned_runner_id)"),
 			"started_at":          gorm.Expr("COALESCE(EXCLUDED.started_at, workflow_jobs.started_at)"),
 			"completed_at":        gorm.Expr("COALESCE(EXCLUDED.completed_at, workflow_jobs.completed_at)"),

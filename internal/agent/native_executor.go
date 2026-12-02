@@ -53,15 +53,14 @@ func (e *NativeExecutor) CacheStats() (hits, misses int64) {
 }
 
 func (e *NativeExecutor) InspectCache(_ context.Context) CacheUsageReport {
-	buildRoot := filepath.Join(e.workDir, "build-cache")
-	entries, err := os.ReadDir(buildRoot)
-	if err != nil {
-		return CacheUsageReport{}
-	}
 	vols := 0
-	for _, ent := range entries {
-		if ent.IsDir() {
-			vols++
+	for _, root := range []string{filepath.Join(e.workDir, "build-cache"), filepath.Join(e.workDir, "repo-cache")} {
+		if entries, err := os.ReadDir(root); err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() {
+					vols++
+				}
+			}
 		}
 	}
 	return CacheUsageReport{
@@ -75,27 +74,35 @@ func (e *NativeExecutor) PruneCache(_ context.Context, scope string) (CachePrune
 		return CachePruneReport{Scope: scope}, fmt.Errorf("%w: invalid prune cache scope %q", domain.ErrValidation, scope)
 	}
 	report := CachePruneReport{Scope: norm}
-	if norm != "all" && norm != "build_cache" {
+	pruneRoots := make([]string, 0, 2)
+	if norm == "all" || norm == "build_cache" {
+		pruneRoots = append(pruneRoots, filepath.Join(e.workDir, "build-cache"))
+	}
+	if norm == "all" || norm == "repo_cache" {
+		pruneRoots = append(pruneRoots, filepath.Join(e.workDir, "repo-cache"))
+	}
+	if len(pruneRoots) == 0 {
 		return report, nil
 	}
 
-	buildRoot := filepath.Join(e.workDir, "build-cache")
-	entries, err := os.ReadDir(buildRoot)
-	if err != nil {
-		return report, nil
-	}
 	var freedBytes int64
-	for _, ent := range entries {
-		if !ent.IsDir() {
+	for _, root := range pruneRoots {
+		entries, err := os.ReadDir(root)
+		if err != nil {
 			continue
 		}
-		dirPath := filepath.Join(buildRoot, ent.Name())
-		sz := dirBytes(dirPath)
-		if remErr := os.RemoveAll(dirPath); remErr == nil {
-			report.VolumesRemoved++
-			freedBytes += sz
-			if e.cache != nil {
-				e.cache.ForgetVolume(dirPath)
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				continue
+			}
+			dirPath := filepath.Join(root, ent.Name())
+			sz := dirBytes(dirPath)
+			if remErr := os.RemoveAll(dirPath); remErr == nil {
+				report.VolumesRemoved++
+				freedBytes += sz
+				if e.cache != nil {
+					e.cache.ForgetVolume(dirPath)
+				}
 			}
 		}
 	}
@@ -170,6 +177,31 @@ func (e *NativeExecutor) ExecuteWithLogs(ctx context.Context, task *TaskPayload,
 					vcpu = runtime.NumCPU()
 				}
 				env = append(env, orchestrator.CacheEnvVarsWithToolCache(cacheRoot, toolDir, task.BuildProfile, vcpu)...)
+			}
+		}
+		if task.RepoCacheEnabled && strings.TrimSpace(task.RepoFullName) != "" {
+			if repoKey := e.cache.RepoScopeKey(task.RepoFullName); repoKey != "" {
+				repoName := task.RepoFullName
+				if _, after, ok := strings.Cut(task.RepoFullName, "/"); ok && after != "" {
+					repoName = after
+				}
+				repoName = strings.Trim(sanitizePathSegment(repoName), ".")
+				if repoName != "" {
+					slotName, slotIdx := e.cache.AcquireRepoCacheSlot(repoKey)
+					defer e.cache.ReleaseRepoCacheSlot(slotName)
+					repoCacheDir := filepath.Join(e.workDir, "repo-cache", repoKey, fmt.Sprintf("slot-%d", slotIdx))
+					_, statErr := os.Stat(repoCacheDir)
+					existed := statErr == nil
+					if mkErr := os.MkdirAll(repoCacheDir, 0o755); mkErr == nil {
+						e.cache.TrackVolumeHitMiss(repoCacheDir, existed)
+						orchestrator.PrepareCachedGitDir(repoCacheDir)
+						workParent := filepath.Join(jobDir, "_work", repoName)
+						if _ = os.MkdirAll(workParent, 0o755); true {
+							_ = os.Symlink(repoCacheDir, filepath.Join(workParent, repoName))
+						}
+						env = append(env, "RUNWAY_REPO_CACHE_DIR="+repoCacheDir)
+					}
+				}
 			}
 		}
 	}

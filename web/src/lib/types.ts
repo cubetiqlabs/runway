@@ -48,6 +48,8 @@ export interface RunnerPool {
   cache_enabled: boolean
   cache_scope: CacheScope
   cache_max_gb: number
+  repo_cache_enabled: boolean
+  image_cache_enabled: boolean
   sandbox_mode: string
   enabled: boolean
   created_at: string
@@ -97,6 +99,8 @@ export interface ModerationPolicy {
   block_fork_prs: boolean
   max_concurrent_per_repo?: number | null
   max_job_duration_min?: number | null
+  max_download_mbps?: number | null
+  max_upload_mbps?: number | null
   created_at: string
   updated_at: string
 }
@@ -131,6 +135,8 @@ export interface WorkflowJob {
   matched_policy_name?: string
   moderation_decision: string
   moderation_reason: string
+  max_download_mbps?: number | null
+  max_upload_mbps?: number | null
   assigned_runner_id?: string | null
   assigned_runner_name?: string
   queued_at: string
@@ -276,6 +282,7 @@ export interface AgentMetricsSnapshot {
   cache_miss_count: number
   cache_size_mb: number
   build_cache_size_mb?: number
+  repo_cache_size_mb?: number
   dind_cache_size_mb?: number
   docker_images_mb?: number
   docker_build_cache_mb?: number
@@ -294,7 +301,7 @@ export interface AgentMetricsSnapshot {
 
 export interface AgentCachePruneCommand {
   id: string
-  scope: "all" | "build_cache" | "dind_cache" | "docker_unused" | string
+  scope: "all" | "build_cache" | "repo_cache" | "dind_cache" | "docker_unused" | string
   requested_by?: string
   requested_at: string
 }
@@ -323,6 +330,7 @@ export interface AgentMetricPoint {
   cache_miss_count: number
   cache_size_mb?: number
   build_cache_size_mb?: number
+  repo_cache_size_mb?: number
   dind_cache_size_mb?: number
   docker_images_mb?: number
   cache_hit_rate?: number
@@ -348,6 +356,10 @@ export interface AgentTask {
   build_profile: string
   cache_enabled: boolean
   cache_scope: string
+  repo_cache_enabled?: boolean
+  image_cache_enabled?: boolean
+  max_download_mbps?: number
+  max_upload_mbps?: number
   sandbox_mode: string
   status: string
   error_message: string

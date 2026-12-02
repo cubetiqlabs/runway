@@ -36,11 +36,13 @@ func poolToModel(p *domain.RunnerPool) RunnerPoolModel {
 		RunnerGroupID:  p.RunnerGroupID,
 		Provider:       p.Provider,
 		ContainerImage: p.ContainerImage,
-		BuildProfile:   defaultStr(p.BuildProfile, "standard"),
-		CacheEnabled:   p.CacheEnabled,
-		CacheScope:     defaultStr(p.CacheScope, "repo"),
-		CacheMaxGB:     maxInt(p.CacheMaxGB, 20),
-		SandboxMode:    defaultStr(p.SandboxMode, "auto"),
+		BuildProfile:      defaultStr(p.BuildProfile, "standard"),
+		CacheEnabled:      p.CacheEnabled,
+		CacheScope:        defaultStr(p.CacheScope, "repo"),
+		CacheMaxGB:        maxInt(p.CacheMaxGB, 20),
+		RepoCacheEnabled:  p.RepoCacheEnabled,
+		ImageCacheEnabled: p.ImageCacheEnabled,
+		SandboxMode:       defaultStr(p.SandboxMode, "auto"),
 		Enabled:        p.Enabled,
 	}
 }
@@ -68,7 +70,7 @@ func (r *PoolRepo) Update(ctx context.Context, p *domain.RunnerPool) error {
 			"installation_id", "name", "slug", "description", "labels",
 			"os", "arch", "vcpu", "memory_mb", "disk_gb",
 			"min_idle", "max_concurrency", "idle_timeout_sec", "runner_group_id",
-			"provider", "container_image", "build_profile", "cache_enabled", "cache_scope", "cache_max_gb", "sandbox_mode", "enabled",
+			"provider", "container_image", "build_profile", "cache_enabled", "cache_scope", "cache_max_gb", "repo_cache_enabled", "image_cache_enabled", "sandbox_mode", "enabled",
 		).
 		Updates(&m)
 	if res.Error != nil {

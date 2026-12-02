@@ -51,9 +51,9 @@ pkg_install() {
   fi
 }
 
-if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1 || ! command -v zstd >/dev/null 2>&1; then
-  log "Installing required tools (ca-certificates, curl, tar, zstd)..."
-  pkg_install ca-certificates curl tar zstd
+if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1 || ! command -v zstd >/dev/null 2>&1 || ! command -v tc >/dev/null 2>&1; then
+  log "Installing required tools (ca-certificates, curl, tar, zstd, iproute2)..."
+  pkg_install ca-certificates curl tar zstd iproute2
 fi
 
 TMP_DIR="$(mktemp -d)"
@@ -145,6 +145,9 @@ validate_daemon_json() {
 RUNSC_ARGS="--net-raw"
 if /usr/local/bin/runsc --help 2>&1 | grep -q -- "--allow-packet-socket-write"; then
   RUNSC_ARGS="${RUNSC_ARGS} --allow-packet-socket-write"
+fi
+if /usr/local/bin/runsc --help 2>&1 | grep -q -- "--allow-flag-override"; then
+  RUNSC_ARGS="${RUNSC_ARGS} --allow-flag-override"
 fi
 
 log "Registering runsc runtime with Docker Engine (${RUNSC_ARGS}; default runtime stays unchanged)..."

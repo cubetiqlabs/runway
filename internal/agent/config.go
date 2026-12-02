@@ -40,6 +40,9 @@ type Config struct {
 	CacheEnabled         bool
 	CacheMaxGB           int
 	PrewarmImages        bool
+	PruneOnDrain         bool
+	MaxDownloadMbps      int
+	MaxUploadMbps        int
 }
 
 func DefaultConfig(version string) Config {
@@ -61,6 +64,7 @@ func DefaultConfig(version string) Config {
 		CacheEnabled:      true,
 		CacheMaxGB:        20,
 		PrewarmImages:     true,
+		PruneOnDrain:      true,
 	}
 }
 
@@ -152,6 +156,21 @@ func (c *Config) ApplyEnvAndFile(configPath string) error {
 	}
 	if v := strings.TrimSpace(os.Getenv("RUNWAY_AGENT_PREWARM_IMAGES")); v != "" {
 		c.PrewarmImages = !strings.EqualFold(v, "false") && v != "0"
+	}
+	if v := strings.TrimSpace(os.Getenv("RUNWAY_AGENT_PRUNE_ON_DRAIN")); v != "" {
+		c.PruneOnDrain = !strings.EqualFold(v, "false") && v != "0"
+	}
+	if v := strings.TrimSpace(os.Getenv("RUNWAY_AGENT_MAX_DOWNLOAD_MBPS")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n >= 0 {
+			c.MaxDownloadMbps = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("RUNWAY_AGENT_MAX_UPLOAD_MBPS")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n >= 0 {
+			c.MaxUploadMbps = n
+		}
 	}
 	return nil
 }
@@ -315,6 +334,8 @@ func ResolveDockerOptions(cfg Config) orchestrator.DockerOptions {
 		DinDImage:         dindImg,
 		CacheEnabled:      cfg.CacheEnabled,
 		CacheMaxGB:        cfg.CacheMaxGB,
+		MaxDownloadMbps:   cfg.MaxDownloadMbps,
+		MaxUploadMbps:     cfg.MaxUploadMbps,
 	}
 }
 

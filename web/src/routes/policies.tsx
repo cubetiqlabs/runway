@@ -63,6 +63,8 @@ const policyFormSchema = z.object({
   labelPatterns: z.string(),
   block_fork_prs: z.boolean(),
   max_concurrent_per_repo: z.string(),
+  max_download_mbps: z.string(),
+  max_upload_mbps: z.string(),
 })
 
 type PolicyFormValues = z.infer<typeof policyFormSchema>
@@ -80,6 +82,8 @@ const EMPTY_POLICY: PolicyFormValues = {
   labelPatterns: "",
   block_fork_prs: true,
   max_concurrent_per_repo: "",
+  max_download_mbps: "",
+  max_upload_mbps: "",
 }
 
 const simFormSchema = z.object({
@@ -112,6 +116,8 @@ function policyToFormValues(p: ModerationPolicy | null): PolicyFormValues {
     labelPatterns: Array.isArray(p.label_patterns) ? p.label_patterns.join(", ") : "",
     block_fork_prs: p.block_fork_prs ?? false,
     max_concurrent_per_repo: p.max_concurrent_per_repo ? String(p.max_concurrent_per_repo) : "",
+    max_download_mbps: p.max_download_mbps ? String(p.max_download_mbps) : "",
+    max_upload_mbps: p.max_upload_mbps ? String(p.max_upload_mbps) : "",
   }
 }
 
@@ -133,7 +139,13 @@ function PoliciesPage() {
 
   const [simOpen, setSimOpen] = useState(false)
   const [simResult, setSimResult] = useState<{
-    decision: { action: PolicyAction; policy_name: string; reason: string }
+    decision: {
+      action: PolicyAction
+      policy_name: string
+      reason: string
+      max_download_mbps?: number | null
+      max_upload_mbps?: number | null
+    }
     matched_pool: RunnerPool | null
   } | null>(null)
 
@@ -309,6 +321,16 @@ function PoliciesPage() {
                 Max {p.max_concurrent_per_repo}/repo
               </Badge>
             )}
+            {p.max_download_mbps && (
+              <Badge variant="outline" className="text-[10px] font-mono">
+                DL {p.max_download_mbps} Mbps
+              </Badge>
+            )}
+            {p.max_upload_mbps && (
+              <Badge variant="outline" className="text-[10px] font-mono">
+                UL {p.max_upload_mbps} Mbps
+              </Badge>
+            )}
           </div>
         ),
       },
@@ -473,6 +495,14 @@ function PoliciesPage() {
                 const maxConc = value.max_concurrent_per_repo.trim()
                   ? Number(value.max_concurrent_per_repo.trim())
                   : null
+                const maxDL =
+                  value.max_download_mbps.trim() && Number(value.max_download_mbps.trim()) > 0
+                    ? Number(value.max_download_mbps.trim())
+                    : null
+                const maxUL =
+                  value.max_upload_mbps.trim() && Number(value.max_upload_mbps.trim()) > 0
+                    ? Number(value.max_upload_mbps.trim())
+                    : null
                 const payload: Partial<ModerationPolicy> = {
                   name: value.name.trim(),
                   description: value.description.trim(),
@@ -485,6 +515,8 @@ function PoliciesPage() {
                   label_patterns: splitPatterns(value.labelPatterns),
                   block_fork_prs: value.block_fork_prs,
                   max_concurrent_per_repo: maxConc,
+                  max_download_mbps: maxDL,
+                  max_upload_mbps: maxUL,
                 }
                 await saveMutation.mutateAsync({
                   id: editingPolicy?.id || value.id || undefined,
@@ -602,6 +634,12 @@ function PoliciesPage() {
                   Matched pool:{" "}
                   <strong>{simResult.matched_pool?.name || "None (job ignored)"}</strong>
                 </div>
+                {(simResult.decision.max_download_mbps || simResult.decision.max_upload_mbps) && (
+                  <div className="text-[11px] font-mono">
+                    Bandwidth Cap: DL {simResult.decision.max_download_mbps ?? "Unlimited"} Mbps / UL{" "}
+                    {simResult.decision.max_upload_mbps ?? "Unlimited"} Mbps
+                  </div>
+                )}
               </div>
             )}
 
@@ -744,6 +782,37 @@ function PolicyFormBody({
               <FieldLabel htmlFor="pol-cap">Max Concurrent / Repo</FieldLabel>
               <Input
                 id="pol-cap"
+                inputMode="numeric"
+                placeholder="Unlimited"
+                value={field.state.value}
+                onChange={(e) => field.handleChange(e.target.value)}
+              />
+            </Field>
+          )}
+        </policyForm.Field>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <policyForm.Field name="max_download_mbps">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="pol-max-dl">Max Download (Mbps)</FieldLabel>
+              <Input
+                id="pol-max-dl"
+                inputMode="numeric"
+                placeholder="Unlimited"
+                value={field.state.value}
+                onChange={(e) => field.handleChange(e.target.value)}
+              />
+            </Field>
+          )}
+        </policyForm.Field>
+        <policyForm.Field name="max_upload_mbps">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="pol-max-ul">Max Upload (Mbps)</FieldLabel>
+              <Input
+                id="pol-max-ul"
                 inputMode="numeric"
                 placeholder="Unlimited"
                 value={field.state.value}

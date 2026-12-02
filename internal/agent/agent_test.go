@@ -302,3 +302,105 @@ func TestDockerExecutorStreamsLogsBeforeTerminate(t *testing.T) {
 		t.Fatalf("expected redacted live log entry, got %+v", collected)
 	}
 }
+
+func TestConfigBandwidthAndDrainPrune(t *testing.T) {
+	t.Setenv("RUNWAY_AGENT_MAX_DOWNLOAD_MBPS", "300")
+	t.Setenv("RUNWAY_AGENT_MAX_UPLOAD_MBPS", "120")
+	t.Setenv("RUNWAY_AGENT_PRUNE_ON_DRAIN", "false")
+
+	cfg := DefaultConfig("1.0.0")
+	if !cfg.PruneOnDrain {
+		t.Fatal("expected PruneOnDrain=true by default")
+	}
+	if err := cfg.ApplyEnvAndFile(""); err != nil {
+		t.Fatalf("ApplyEnvAndFile failed: %v", err)
+	}
+	if cfg.MaxDownloadMbps != 300 || cfg.MaxUploadMbps != 120 || cfg.PruneOnDrain {
+		t.Fatalf("unexpected parsed config: %+v", cfg)
+	}
+	dOpts := ResolveDockerOptions(cfg)
+	if dOpts.MaxDownloadMbps != 300 || dOpts.MaxUploadMbps != 120 {
+		t.Fatalf("expected ResolveDockerOptions bandwidth propagation, got %+v", dOpts)
+	}
+
+	// Verify MetricsCollector tracks repo cache footprint cleanly.
+	tmp := t.TempDir()
+	mc := NewMetricsCollector(tmp)
+	snap := mc.Collect("runsc", true, 2, 1, CacheUsageReport{BuildCacheMB: 100, RepoCacheMB: 250, DinDCacheMB: 50}, nil, 0, 1, 0, 0, 500)
+	if snap.RepoCacheSizeMB != 250 || snap.CacheSizeMB != 400 {
+		t.Fatalf("expected RepoCacheSizeMB=250 and CacheSizeMB=400, got %+v", snap)
+	}
+}
+
+type stubPrunerExecutor struct {
+	stubExecutor
+	prunedScopes chan string
+}
+
+func (s *stubPrunerExecutor) PruneCache(_ context.Context, scope string) (CachePruneReport, error) {
+	s.prunedScopes <- scope
+	return CachePruneReport{Scope: scope, FreedMB: 64, VolumesRemoved: 1, ImagesRemoved: 2}, nil
+}
+
+func TestAgentPrunesImagesAndDinDCacheOnDrain(t *testing.T) {
+	var serverStatus atomic.Value
+	serverStatus.Store("drained")
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/agent/heartbeat" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(HeartbeatResponse{
+				Status:        serverStatus.Load().(string),
+				CancelTaskIDs: []uuid.UUID{},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	cfg := DefaultConfig("1.0.0")
+	cfg.ServerURL = ts.URL
+	cfg.Token = "rwa_test"
+	cfg.PruneOnDrain = true
+
+	pruner := &stubPrunerExecutor{prunedScopes: make(chan string, 8)}
+	ag := &Agent{
+		cfg:             cfg,
+		log:             zap.NewNop(),
+		client:          NewClient(cfg.ServerURL, cfg.Token, cfg.Version),
+		executor:        pruner,
+		metrics:         NewMetricsCollector(t.TempDir()),
+		runtime:         "docker",
+		hostname:        "drain-host",
+		sem:             make(chan struct{}, 1),
+		cancels:         make(map[uuid.UUID]context.CancelFunc),
+		pollNowCh:       make(chan struct{}, 1),
+		updateRestartCh: make(chan string, 1),
+	}
+
+	ag.sendHeartbeat(context.Background())
+
+	var seen []string
+	deadline := time.After(2 * time.Second)
+	for len(seen) < 2 {
+		select {
+		case sc := <-pruner.prunedScopes:
+			seen = append(seen, sc)
+		case <-deadline:
+			t.Fatalf("timed out waiting for drain prune scopes, got %v", seen)
+		}
+	}
+	joined := strings.Join(seen, ",")
+	if !strings.Contains(joined, "dind_cache") || !strings.Contains(joined, "docker_unused") {
+		t.Fatalf("expected drain to prune dind_cache and docker_unused, got %v", seen)
+	}
+
+	// Repeated drained heartbeat must not re-trigger drain prune until agent resumes online.
+	ag.sendHeartbeat(context.Background())
+	select {
+	case extra := <-pruner.prunedScopes:
+		t.Fatalf("unexpected duplicate drain prune for scope %s", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+}

@@ -62,7 +62,8 @@ if [ -n "$TC_ACTIVE" ] && [ -d "$TC_ACTIVE" ]; then
   done;
 fi;
 if [ -n "${DOCKER_HOST:-}" ] && command -v docker >/dev/null 2>&1; then i=0; while [ "$i" -lt 240 ]; do if docker info >/dev/null 2>&1; then break; fi; i=$((i+1)); sleep 0.1 2>/dev/null || sleep 1; done; fi;
-if [ -d /home/runner ]; then touch /home/runner/.env 2>/dev/null || true; for k in DOCKER_HOST RUNWAY_CACHE_DIR RUNNER_TOOL_CACHE AGENT_TOOLSDIRECTORY GOMODCACHE GOCACHE NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR PIP_CACHE_DIR CARGO_HOME CCACHE_DIR SCCACHE_DIR DOCKER_BUILDKIT COMPOSE_DOCKER_CLI_BUILD BUILDX_NO_DEFAULT_ATTESTATIONS MAKEFLAGS GOMAXPROCS CARGO_BUILD_JOBS; do eval "val=\${$k:-}"; if [ -n "$val" ]; then if [ -f /home/runner/.env ] && grep -q "^${k}=" /home/runner/.env 2>/dev/null; then grep -v "^${k}=" /home/runner/.env > /home/runner/.env.tmp 2>/dev/null && mv /home/runner/.env.tmp /home/runner/.env 2>/dev/null || true; fi; printf '%s=%s\n' "$k" "$val" >> /home/runner/.env 2>/dev/null || true; fi; done; fi;
+if [ -n "${RUNWAY_REPO_CACHE_DIR:-}" ] && command -v git >/dev/null 2>&1; then mkdir -p "$RUNWAY_REPO_CACHE_DIR" 2>/dev/null || true; git config --global --add safe.directory "$RUNWAY_REPO_CACHE_DIR" 2>/dev/null || true; git config --global fetch.parallel 0 2>/dev/null || true; git config --global fetch.writeCommitGraph true 2>/dev/null || true; git config --global protocol.version 2 2>/dev/null || true; if [ -d "$RUNWAY_REPO_CACHE_DIR/.git" ]; then find "$RUNWAY_REPO_CACHE_DIR/.git" -maxdepth 2 -name '*.lock' -delete 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all http.https://github.com/.extraheader 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all credential.helper 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all core.hooksPath 2>/dev/null || true; if [ -d "$RUNWAY_REPO_CACHE_DIR/.git/hooks" ]; then find "$RUNWAY_REPO_CACHE_DIR/.git/hooks" -type f ! -name '*.sample' -delete 2>/dev/null || true; fi; if ! git -C "$RUNWAY_REPO_CACHE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then rm -rf "$RUNWAY_REPO_CACHE_DIR"/* "$RUNWAY_REPO_CACHE_DIR"/.[!.]* "$RUNWAY_REPO_CACHE_DIR"/..?* 2>/dev/null || true; fi; fi; fi;
+if [ -d /home/runner ]; then touch /home/runner/.env 2>/dev/null || true; for k in DOCKER_HOST RUNWAY_CACHE_DIR RUNWAY_REPO_CACHE_DIR RUNNER_TOOL_CACHE AGENT_TOOLSDIRECTORY GOMODCACHE GOCACHE NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR PIP_CACHE_DIR CARGO_HOME CCACHE_DIR SCCACHE_DIR DOCKER_BUILDKIT COMPOSE_DOCKER_CLI_BUILD BUILDX_NO_DEFAULT_ATTESTATIONS MAKEFLAGS GOMAXPROCS CARGO_BUILD_JOBS; do eval "val=\${$k:-}"; if [ -n "$val" ]; then if [ -f /home/runner/.env ] && grep -q "^${k}=" /home/runner/.env 2>/dev/null; then grep -v "^${k}=" /home/runner/.env > /home/runner/.env.tmp 2>/dev/null && mv /home/runner/.env.tmp /home/runner/.env 2>/dev/null || true; fi; printf '%s=%s\n' "$k" "$val" >> /home/runner/.env 2>/dev/null || true; fi; done; fi;
 if [ "${RUNWAY_DIND_PORT_PROXY:-}" = "1" ] && [ -x /usr/local/bin/runway-portfwd ]; then /usr/local/bin/runway-portfwd >/tmp/runway-portfwd.log 2>&1 & fi;
 if [ -x /home/runner/run.sh ]; then exec /home/runner/run.sh --jitconfig "$JIT"; elif [ -x ./run.sh ]; then exec ./run.sh --jitconfig "$JIT"; else exec run.sh --jitconfig "$JIT"; fi`
 
@@ -78,6 +79,8 @@ type DockerOptions struct {
 	DinDImage         string
 	CacheEnabled      bool
 	CacheMaxGB        int
+	MaxDownloadMbps   int // Optional host-level download rate cap (Mbps) combined with policy limits
+	MaxUploadMbps     int // Optional host-level upload rate cap (Mbps) combined with policy limits
 }
 
 type dockerHostInfo struct {
@@ -92,6 +95,7 @@ type dockerPodRef struct {
 	networkID     string
 	volumeName    string
 	dindSlotVol   string
+	repoSlotVol   string
 	toolSlotLease string
 }
 
@@ -403,6 +407,14 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 
 	isGVisor := strings.EqualFold(sandboxRuntime, "runsc")
 	dnsServers := d.resolveDNS(sandboxRuntime)
+	effectiveDL, effectiveUL := ResolveEffectiveBandwidth(req.MaxDownloadMbps, req.MaxUploadMbps, d.opts.MaxDownloadMbps, d.opts.MaxUploadMbps)
+	gVisorQdiscRequested := false
+	if isGVisor && effectiveUL > 0 {
+		if qdiscAnn := GVisorTBFAnnotations(effectiveUL); len(qdiscAnn) > 0 {
+			hostConfig["Annotations"] = qdiscAnn
+			gVisorQdiscRequested = true
+		}
+	}
 
 	var pod dockerPodRef
 	var binds []string
@@ -449,6 +461,33 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 		)
 	}
 
+	var repoCacheVolume string
+	var repoWorkPath string
+	if req.Pool.RepoCacheEnabled && req.Pool.CacheEnabled && !req.IsForkPR && strings.TrimSpace(req.RepoFullName) != "" && d.cache != nil {
+		if repoName := repoWorkSubdir(req.RepoFullName); repoName != "" {
+			if repoKey := d.cache.RepoScopeKey(req.RepoFullName); repoKey != "" {
+				repoVolCandidate, _ := d.cache.AcquireRepoCacheSlot(repoKey)
+				existed := d.volumeExists(ctx, repoVolCandidate)
+				if createdRepoVol, repoVolErr := d.createVolume(ctx, repoVolCandidate, map[string]string{
+					"runway.managed":   "true",
+					"runway.cache":     "repo",
+					"runway.repo":      req.RepoFullName,
+					"runway.cache_key": repoKey,
+				}); repoVolErr == nil && createdRepoVol != "" {
+					repoCacheVolume = createdRepoVol
+					pod.repoSlotVol = repoVolCandidate
+					d.cache.TrackVolumeHitMiss(repoCacheVolume, existed)
+					d.ensureRepoVolumePermissions(ctx, image, repoCacheVolume)
+					repoWorkPath = "/home/runner/_work/" + repoName + "/" + repoName
+					binds = append(binds, repoCacheVolume+":"+repoWorkPath)
+					env = append(env, "RUNWAY_REPO_CACHE_DIR="+repoWorkPath)
+				} else {
+					d.cache.ReleaseRepoCacheSlot(repoVolCandidate)
+				}
+			}
+		}
+	}
+
 	if d.opts.IsolatedDinD && strings.TrimSpace(d.opts.RunnerDockerHost) == "" {
 		shortID := strings.ReplaceAll(req.RunnerID.String(), "-", "")
 		if len(shortID) > 12 {
@@ -473,7 +512,10 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 		if pod.volumeName != "" {
 			sidecarBinds = append(sidecarBinds, pod.volumeName+":/home/runner/_work")
 		}
-		if buildProfile == "ultra" && req.Pool.CacheEnabled && !req.IsForkPR && cacheScopeKey != "" && d.cache != nil {
+		if repoCacheVolume != "" && repoWorkPath != "" {
+			sidecarBinds = append(sidecarBinds, repoCacheVolume+":"+repoWorkPath)
+		}
+		if (buildProfile == "ultra" || req.Pool.ImageCacheEnabled) && req.Pool.CacheEnabled && !req.IsForkPR && cacheScopeKey != "" && d.cache != nil {
 			dindVolCandidate, _ := d.cache.AcquireDinDCacheSlot(cacheScopeKey)
 			if createdDinDVol, dindVolErr := d.createVolume(ctx, dindVolCandidate, map[string]string{
 				"runway.managed":   "true",
@@ -517,7 +559,7 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 			"HostConfig": sidecarHostConfig,
 		}
 
-		sidecarID, sidecarErr := d.createAndStartContainer(ctx, sidecarName, dindImage, sidecarPayload)
+		sidecarID, sidecarErr := d.createAndStartContainerWithCacheOpt(ctx, sidecarName, dindImage, sidecarPayload, req.Pool.ImageCacheEnabled)
 		if sidecarErr != nil {
 			_ = d.Terminate(context.Background(), formatProviderRef(pod))
 			return nil, fmt.Errorf("start isolated dind sidecar: %w", sidecarErr)
@@ -576,30 +618,85 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 		"HostConfig": hostConfig,
 	}
 
-	containerID, err := d.createAndStartContainer(ctx, req.RunnerName, image, payload)
+	containerID, err := d.createAndStartContainerWithCacheOpt(ctx, req.RunnerName, image, payload, req.Pool.ImageCacheEnabled)
 	if err != nil {
-		if pod.sidecarID != "" || pod.networkID != "" || pod.volumeName != "" || pod.toolSlotLease != "" {
+		if pod.sidecarID != "" || pod.networkID != "" || pod.volumeName != "" || pod.toolSlotLease != "" || pod.repoSlotVol != "" || pod.dindSlotVol != "" {
 			_ = d.Terminate(context.Background(), formatProviderRef(pod))
 		}
 		return nil, err
 	}
 	pod.containerID = containerID
 
+	var bwResult *BandwidthApplyResult
+	if effectiveDL > 0 || effectiveUL > 0 {
+		appliedRes := BandwidthApplyResult{
+			DownloadMbps: effectiveDL,
+			UploadMbps:   effectiveUL,
+			Method:       "none",
+		}
+		targets := []string{}
+		if pod.sidecarID != "" && !isGVisor {
+			// Standard runc DinD shares sidecarID netns via NetworkMode: container:<sidecarID>.
+			targets = append(targets, pod.sidecarID)
+		} else {
+			if pod.sidecarID != "" {
+				targets = append(targets, pod.sidecarID)
+			}
+			targets = append(targets, pod.containerID)
+		}
+		anyApplied := false
+		var lastErr string
+		for _, cid := range targets {
+			sbKey, sbErr := d.inspectContainerSandboxKey(ctx, cid)
+			if sbErr != nil {
+				lastErr = sbErr.Error()
+				continue
+			}
+			r := ApplyContainerBandwidthLimit(ctx, sbKey, effectiveDL, effectiveUL)
+			if r.Applied {
+				anyApplied = true
+				appliedRes.Method = r.Method
+			} else if r.Error != "" {
+				lastErr = r.Error
+				if appliedRes.Method == "none" && r.Method != "" {
+					appliedRes.Method = r.Method
+				}
+			}
+		}
+		appliedRes.Applied = anyApplied
+		if !anyApplied && lastErr != "" {
+			appliedRes.Error = lastErr
+		}
+		bwResult = &appliedRes
+	}
+
 	effectiveRuntime := sandboxRuntime
 	if effectiveRuntime == "" {
 		effectiveRuntime = "runc"
 	}
 	hostInfoMap := map[string]any{
-		"provider":        "docker",
-		"container_id":    containerID,
-		"image":           image,
-		"vcpu":            vcpu,
-		"memory_mb":       memBytes / (1024 * 1024),
-		"sandbox_runtime": effectiveRuntime,
-		"isolated_dind":   pod.sidecarID != "",
-		"build_profile":   buildProfile,
-		"cache_volume":    cacheVolume,
-		"cache_readonly":  req.IsForkPR && cacheVolume != "",
+		"provider":            "docker",
+		"container_id":        containerID,
+		"image":               image,
+		"vcpu":                vcpu,
+		"memory_mb":           memBytes / (1024 * 1024),
+		"sandbox_runtime":     effectiveRuntime,
+		"isolated_dind":       pod.sidecarID != "",
+		"build_profile":       buildProfile,
+		"cache_volume":        cacheVolume,
+		"cache_readonly":      req.IsForkPR && cacheVolume != "",
+		"repo_cache_volume":   repoCacheVolume,
+		"image_cache_enabled": req.Pool.ImageCacheEnabled,
+	}
+	if bwResult != nil {
+		hostInfoMap["bandwidth_limit"] = map[string]any{
+			"download_mbps": bwResult.DownloadMbps,
+			"upload_mbps":   bwResult.UploadMbps,
+			"applied":       bwResult.Applied,
+			"method":        bwResult.Method,
+			"gvisor_qdisc":  gVisorQdiscRequested,
+			"error":         bwResult.Error,
+		}
 	}
 	if len(dnsServers) > 0 {
 		hostInfoMap["runner_dns"] = dnsServers
@@ -679,25 +776,91 @@ func (d *DockerProvisioner) inspectContainerIP(ctx context.Context, containerID,
 	return "", fmt.Errorf("docker container %s returned empty IP address", containerID)
 }
 
+func (d *DockerProvisioner) inspectContainerSandboxKey(ctx context.Context, containerID string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/containers/%s/json", d.baseURL, url.PathEscape(containerID)), nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("docker inspect container sandbox key: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", fmt.Errorf("docker inspect container sandbox key failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var inspect struct {
+		NetworkSettings struct {
+			SandboxKey string `json:"SandboxKey"`
+		} `json:"NetworkSettings"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&inspect); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(inspect.NetworkSettings.SandboxKey), nil
+}
+
+func repoWorkSubdir(repoFullName string) string {
+	trimmed := strings.TrimSpace(repoFullName)
+	if trimmed == "" {
+		return ""
+	}
+	name := trimmed
+	if _, after, ok := strings.Cut(trimmed, "/"); ok && after != "" {
+		name = after
+	}
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	cleaned := strings.Trim(b.String(), ".")
+	if cleaned == "" {
+		return "repo"
+	}
+	return cleaned
+}
+
 func (d *DockerProvisioner) createAndStartContainer(ctx context.Context, name, image string, payload map[string]any) (string, error) {
+	return d.createAndStartContainerWithCacheOpt(ctx, name, image, payload, false)
+}
+
+func (d *DockerProvisioner) createAndStartContainerWithCacheOpt(ctx context.Context, name, image string, payload map[string]any, imageCacheEnabled bool) (string, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
 
-	containerID, err := d.createContainer(ctx, name, body)
+	tryCreate := func(curBody []byte) (string, error) {
+		id, cErr := d.createContainer(ctx, name, curBody)
+		if cErr != nil && !isImageNotFoundError(cErr) && stripGVisorQdiscAnnotations(payload) {
+			if retryBody, mErr := json.Marshal(payload); mErr == nil {
+				id, cErr = d.createContainer(ctx, name, retryBody)
+			}
+		}
+		return id, cErr
+	}
+
+	containerID, err := tryCreate(body)
 	pulledNow := false
 	if err != nil && isImageNotFoundError(err) {
 		if pullErr := d.pullImage(ctx, image); pullErr != nil {
 			return "", pullErr
 		}
 		pulledNow = true
-		containerID, err = d.createContainer(ctx, name, body)
+		body, _ = json.Marshal(payload)
+		containerID, err = tryCreate(body)
 	}
 	if err != nil {
 		return "", err
 	}
-	d.recordAndMaybeRefreshLatest(image, pulledNow)
+	d.recordAndMaybeRefreshLatest(image, pulledNow, imageCacheEnabled)
 
 	startReq, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/containers/%s/start", d.baseURL, url.PathEscape(containerID)), nil)
 	if err != nil {
@@ -913,10 +1076,10 @@ func splitImageRepoTag(image string) (repo, tag string) {
 }
 
 func formatProviderRef(pod dockerPodRef) string {
-	if pod.sidecarID == "" && pod.networkID == "" && pod.volumeName == "" && pod.dindSlotVol == "" && pod.toolSlotLease == "" {
+	if pod.sidecarID == "" && pod.networkID == "" && pod.volumeName == "" && pod.dindSlotVol == "" && pod.repoSlotVol == "" && pod.toolSlotLease == "" {
 		return pod.containerID
 	}
-	parts := make([]string, 0, 6)
+	parts := make([]string, 0, 7)
 	if pod.containerID != "" {
 		parts = append(parts, "c="+pod.containerID)
 	}
@@ -931,6 +1094,9 @@ func formatProviderRef(pod dockerPodRef) string {
 	}
 	if pod.dindSlotVol != "" {
 		parts = append(parts, "d="+pod.dindSlotVol)
+	}
+	if pod.repoSlotVol != "" {
+		parts = append(parts, "r="+pod.repoSlotVol)
 	}
 	if pod.toolSlotLease != "" {
 		parts = append(parts, "t="+pod.toolSlotLease)
@@ -960,6 +1126,8 @@ func parseProviderRef(raw string) dockerPodRef {
 			pod.volumeName = v
 		case "d":
 			pod.dindSlotVol = v
+		case "r":
+			pod.repoSlotVol = v
 		case "t":
 			pod.toolSlotLease = v
 		}
@@ -1086,10 +1254,48 @@ func (d *DockerProvisioner) ensureCacheVolumePermissions(ctx context.Context, im
 	d.cache.MarkVolumeHealed(cacheVolume)
 }
 
+func (d *DockerProvisioner) ensureRepoVolumePermissions(ctx context.Context, image, repoVolume string) {
+	if d.cache == nil || repoVolume == "" || d.cache.IsVolumeHealed(repoVolume) {
+		return
+	}
+	initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	initName := "runway-repocache-init-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	payload := map[string]any{
+		"Image":      image,
+		"User":       "0:0",
+		"Entrypoint": []string{"/bin/sh", "-c"},
+		"Cmd": []string{
+			"chown -R 1001:1001 /runway-repo && chmod -R u+rwX /runway-repo",
+		},
+		"HostConfig": map[string]any{
+			"AutoRemove":  true,
+			"NetworkMode": "none",
+			"Binds":       []string{repoVolume + ":/runway-repo"},
+		},
+	}
+	cid, err := d.createAndStartContainerWithCacheOpt(initCtx, initName, image, payload, true)
+	if err != nil {
+		return
+	}
+	waitReq, reqErr := http.NewRequestWithContext(initCtx, http.MethodPost, fmt.Sprintf("%s/containers/%s/wait", d.baseURL, url.PathEscape(cid)), nil)
+	if reqErr == nil {
+		if resp, doErr := d.client.Do(waitReq); doErr == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+		}
+	}
+	d.cache.MarkVolumeHealed(repoVolume)
+}
+
 func (d *DockerProvisioner) Terminate(ctx context.Context, providerRef string) error {
 	pod := parseProviderRef(providerRef)
 	if pod.dindSlotVol != "" && d.cache != nil {
 		d.cache.ReleaseDinDCacheSlot(pod.dindSlotVol)
+	}
+	if pod.repoSlotVol != "" && d.cache != nil {
+		d.cache.ReleaseRepoCacheSlot(pod.repoSlotVol)
 	}
 	if pod.toolSlotLease != "" && d.cache != nil {
 		d.cache.ReleaseToolCacheSlot(pod.toolSlotLease)
@@ -1381,8 +1587,9 @@ func (d *DockerProvisioner) Healthy(ctx context.Context, providerRef string) (bo
 }
 
 // recordAndMaybeRefreshLatest tracks when an image was last pulled and triggers
-// a non-blocking background pull for :latest images older than latestRefreshInterval.
-func (d *DockerProvisioner) recordAndMaybeRefreshLatest(image string, pulledNow bool) {
+// a non-blocking background pull for :latest images older than latestRefreshInterval
+// unless pool-level ImageCacheEnabled keeps the current local image cached until prune/drain.
+func (d *DockerProvisioner) recordAndMaybeRefreshLatest(image string, pulledNow, imageCacheEnabled bool) {
 	_, tag := splitImageRepoTag(image)
 	if tag != "latest" {
 		return
@@ -1398,6 +1605,13 @@ func (d *DockerProvisioner) recordAndMaybeRefreshLatest(image string, pulledNow 
 	}
 	if pulledNow {
 		d.lastPulled[image] = now
+		d.pullMu.Unlock()
+		return
+	}
+	if imageCacheEnabled {
+		if _, ok := d.lastPulled[image]; !ok {
+			d.lastPulled[image] = now
+		}
 		d.pullMu.Unlock()
 		return
 	}
@@ -1429,13 +1643,14 @@ func (d *DockerProvisioner) recordAndMaybeRefreshLatest(image string, pulledNow 
 
 // DockerCacheUsage summarizes disk usage across Runway cache volumes, Docker images, and BuildKit cache.
 type DockerCacheUsage struct {
-	BuildCacheMB      int64 `json:"build_cache_size_mb"`
-	DinDCacheMB       int64 `json:"dind_cache_size_mb"`
-	DockerImagesMB    int64 `json:"docker_images_mb"`
+	BuildCacheMB       int64 `json:"build_cache_size_mb"`
+	RepoCacheMB        int64 `json:"repo_cache_size_mb"`
+	DinDCacheMB        int64 `json:"dind_cache_size_mb"`
+	DockerImagesMB     int64 `json:"docker_images_mb"`
 	DockerBuildCacheMB int64 `json:"docker_build_cache_mb"`
-	CacheVolumeCount  int   `json:"cache_volume_count"`
-	ImagesCount       int   `json:"docker_images_count"`
-	ContainersRunning int   `json:"docker_containers_running"`
+	CacheVolumeCount   int   `json:"cache_volume_count"`
+	ImagesCount        int   `json:"docker_images_count"`
+	ContainersRunning  int   `json:"docker_containers_running"`
 }
 
 // PruneCacheReport summarizes resources reclaimed by a cache prune run.
@@ -1477,14 +1692,14 @@ func (d *DockerProvisioner) InspectCacheUsage(ctx context.Context) (DockerCacheU
 			return usage, err
 		}
 		for _, v := range vols {
-			if strings.HasPrefix(v, "runway-cache-") || strings.HasPrefix(v, "runway-dind-cache-") {
+			if strings.HasPrefix(v, "runway-cache-") || strings.HasPrefix(v, "runway-repo-") || strings.HasPrefix(v, "runway-dind-cache-") {
 				usage.CacheVolumeCount++
 			}
 		}
 		return usage, nil
 	}
 
-	var buildBytes, dindBytes, imgBytes, buildKitBytes int64
+	var buildBytes, repoBytes, dindBytes, imgBytes, buildKitBytes int64
 	for _, v := range df.Volumes {
 		sz := v.UsageData.Size
 		if sz < 0 {
@@ -1493,6 +1708,9 @@ func (d *DockerProvisioner) InspectCacheUsage(ctx context.Context) (DockerCacheU
 		switch {
 		case strings.HasPrefix(v.Name, "runway-cache-"):
 			buildBytes += sz
+			usage.CacheVolumeCount++
+		case strings.HasPrefix(v.Name, "runway-repo-"):
+			repoBytes += sz
 			usage.CacheVolumeCount++
 		case strings.HasPrefix(v.Name, "runway-dind-cache-"):
 			dindBytes += sz
@@ -1516,6 +1734,7 @@ func (d *DockerProvisioner) InspectCacheUsage(ctx context.Context) (DockerCacheU
 	}
 
 	usage.BuildCacheMB = buildBytes / (1024 * 1024)
+	usage.RepoCacheMB = repoBytes / (1024 * 1024)
 	usage.DinDCacheMB = dindBytes / (1024 * 1024)
 	usage.DockerImagesMB = imgBytes / (1024 * 1024)
 	usage.DockerBuildCacheMB = buildKitBytes / (1024 * 1024)
@@ -1530,6 +1749,8 @@ func NormalizeCachePruneScope(scope string) string {
 		return "all"
 	case "build_cache", "build-cache":
 		return "build_cache"
+	case "repo_cache", "repo-cache":
+		return "repo_cache"
 	case "dind_cache", "dind-cache":
 		return "dind_cache"
 	case "docker_unused", "docker-unused", "images":
@@ -1561,20 +1782,24 @@ func (d *DockerProvisioner) PruneCache(ctx context.Context, scope string) (Prune
 	}
 
 	var freedBytes int64
-	if normScope == "all" || normScope == "build_cache" || normScope == "dind_cache" {
+	if normScope == "all" || normScope == "build_cache" || normScope == "repo_cache" || normScope == "dind_cache" {
 		for _, name := range volumeNames {
 			isBuild := strings.HasPrefix(name, "runway-cache-")
+			isRepo := strings.HasPrefix(name, "runway-repo-")
 			isDinD := strings.HasPrefix(name, "runway-dind-cache-")
-			if !isBuild && !isDinD {
+			if !isBuild && !isRepo && !isDinD {
 				continue
 			}
 			if normScope == "build_cache" && !isBuild {
 				continue
 			}
+			if normScope == "repo_cache" && !isRepo {
+				continue
+			}
 			if normScope == "dind_cache" && !isDinD {
 				continue
 			}
-			if isDinD && d.cache != nil && d.cache.IsVolumeLeased(name) {
+			if (isDinD || isRepo) && d.cache != nil && d.cache.IsVolumeLeased(name) {
 				continue
 			}
 			removed, err := d.tryRemoveVolumeUnforced(ctx, name)
@@ -1679,7 +1904,7 @@ func (d *DockerProvisioner) tryRemoveVolumeUnforced(ctx context.Context, volumeN
 }
 
 func (d *DockerProvisioner) pruneDockerImages(ctx context.Context) (deletedCount int, reclaimed int64) {
-	endpoint := d.baseURL + "/images/prune?filters=" + url.QueryEscape(`{"dangling":{"true":true}}`)
+	endpoint := d.baseURL + "/images/prune?filters=" + url.QueryEscape(`{"dangling":{"false":true}}`)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
 	if err != nil {
 		return 0, 0

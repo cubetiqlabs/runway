@@ -192,6 +192,15 @@ if [ "${WITH_GVISOR}" = "true" ]; then
   log "Installing gVisor (runsc) sandbox and Docker prerequisites..."
   curl -fsSL "https://raw.githubusercontent.com/${REPO}/main/scripts/install-gvisor.sh" -o "${TMP_DIR}/install-gvisor.sh"
   sh "${TMP_DIR}/install-gvisor.sh" --install-docker </dev/null
+elif [ "${GOOS}" = "linux" ] && ! command -v tc >/dev/null 2>&1; then
+  log "Installing iproute2 (tc) for per-runner bandwidth shaping..."
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iproute2 >/dev/null 2>&1 || true
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q iproute-tc >/dev/null 2>&1 || true
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q iproute-tc >/dev/null 2>&1 || true
+  fi
 fi
 
 mkdir -p "${BIN_DIR}" "${CONF_DIR}" "${WORK_DIR}" "${LOG_DIR}"

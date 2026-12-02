@@ -297,6 +297,7 @@ func (s *AgentService) GetAgentDetail(ctx context.Context, id uuid.UUID, window 
 					CacheMissCount:     snap.CacheMissCount,
 					CacheSizeMB:        snap.CacheSizeMB,
 					BuildCacheSizeMB:   snap.BuildCacheSizeMB,
+					RepoCacheSizeMB:    snap.RepoCacheSizeMB,
 					DinDCacheSizeMB:    snap.DinDCacheSizeMB,
 					DockerImagesMB:     snap.DockerImagesMB,
 					CacheHitRate:       snap.CacheHitRate,
@@ -505,6 +506,7 @@ func (s *AgentService) Heartbeat(ctx context.Context, agent *domain.Agent, in Ag
 			"cache_miss_count":     in.Metrics.CacheMissCount,
 			"cache_size_mb":        in.Metrics.CacheSizeMB,
 			"build_cache_size_mb":  in.Metrics.BuildCacheSizeMB,
+			"repo_cache_size_mb":   in.Metrics.RepoCacheSizeMB,
 			"dind_cache_size_mb":   in.Metrics.DinDCacheSizeMB,
 			"docker_images_mb":     in.Metrics.DockerImagesMB,
 			"cache_hit_rate":       in.Metrics.CacheHitRate,
@@ -660,11 +662,15 @@ type ClaimedTaskPayload struct {
 	VCPU             int       `json:"vcpu"`
 	MemoryMB         int       `json:"memory_mb"`
 	IsForkPR         bool      `json:"is_fork_pr"`
-	BuildProfile     string    `json:"build_profile"`
-	CacheEnabled     bool      `json:"cache_enabled"`
-	CacheScope       string    `json:"cache_scope"`
-	SandboxMode      string    `json:"sandbox_mode"`
-	EncodedJITConfig string    `json:"encoded_jit_config"`
+	BuildProfile      string   `json:"build_profile"`
+	CacheEnabled      bool     `json:"cache_enabled"`
+	CacheScope        string   `json:"cache_scope"`
+	RepoCacheEnabled  bool     `json:"repo_cache_enabled"`
+	ImageCacheEnabled bool     `json:"image_cache_enabled"`
+	MaxDownloadMbps   int      `json:"max_download_mbps,omitempty"`
+	MaxUploadMbps     int      `json:"max_upload_mbps,omitempty"`
+	SandboxMode       string   `json:"sandbox_mode"`
+	EncodedJITConfig  string   `json:"encoded_jit_config"`
 }
 
 func (s *AgentService) ClaimTask(ctx context.Context, agent *domain.Agent) (*ClaimedTaskPayload, error) {
@@ -709,11 +715,15 @@ func (s *AgentService) ClaimTask(ctx context.Context, agent *domain.Agent) (*Cla
 		VCPU:             task.VCPU,
 		MemoryMB:         task.MemoryMB,
 		IsForkPR:         task.IsForkPR,
-		BuildProfile:     task.BuildProfile,
-		CacheEnabled:     task.CacheEnabled,
-		CacheScope:       task.CacheScope,
-		SandboxMode:      task.SandboxMode,
-		EncodedJITConfig: string(plainJIT),
+		BuildProfile:      task.BuildProfile,
+		CacheEnabled:      task.CacheEnabled,
+		CacheScope:        task.CacheScope,
+		RepoCacheEnabled:  task.RepoCacheEnabled,
+		ImageCacheEnabled: task.ImageCacheEnabled,
+		MaxDownloadMbps:   task.MaxDownloadMbps,
+		MaxUploadMbps:     task.MaxUploadMbps,
+		SandboxMode:       task.SandboxMode,
+		EncodedJITConfig:  string(plainJIT),
 	}, nil
 }
 

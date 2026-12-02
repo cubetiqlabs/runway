@@ -4,19 +4,27 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 )
 
 // CacheManager manages scoped persistent build caches, exclusive per-job toolcache slots,
-// and concurrency-safe DinD layer cache slot leases.
+// exclusive per-repo workspace cache slots, and concurrency-safe DinD layer cache slot leases.
 type CacheManager struct {
 	mu           sync.Mutex
 	dindSlots    map[string]map[int]bool
 	dindVolIndex map[string]struct {
 		scopeKey string
 		slot     int
+	}
+	repoSlots     map[string]map[int]bool
+	repoVolIndex  map[string]struct {
+		repoKey string
+		slot    int
 	}
 	toolSlots     map[string]map[int]bool
 	toolSlotIndex map[string]struct {
@@ -36,6 +44,11 @@ func NewCacheManager() *CacheManager {
 		dindVolIndex: make(map[string]struct {
 			scopeKey string
 			slot     int
+		}),
+		repoSlots: make(map[string]map[int]bool),
+		repoVolIndex: make(map[string]struct {
+			repoKey string
+			slot    int
 		}),
 		toolSlots: make(map[string]map[int]bool),
 		toolSlotIndex: make(map[string]struct {
@@ -192,15 +205,106 @@ func (c *CacheManager) ReleaseDinDCacheSlot(volName string) {
 	delete(c.dindVolIndex, volName)
 }
 
-// IsVolumeLeased returns true when a DinD layer cache volume is currently leased by an active job.
+// RepoScopeKey returns a deterministic 12-hex key scoped strictly per repository owner/name.
+func (c *CacheManager) RepoScopeKey(repoFullName string) string {
+	repo := strings.ToLower(strings.TrimSpace(repoFullName))
+	if repo == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("repows:" + repo))
+	return "r-" + hex.EncodeToString(sum[:6])
+}
+
+// AcquireRepoCacheSlot leases the lowest available exclusive repo workspace slot volume so
+// concurrent jobs for the same repository never share .git/index or working tree state.
+func (c *CacheManager) AcquireRepoCacheSlot(repoKey string) (volName string, slot int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	used := c.repoSlots[repoKey]
+	if used == nil {
+		used = make(map[int]bool)
+		c.repoSlots[repoKey] = used
+	}
+	slot = 0
+	for used[slot] {
+		slot++
+	}
+	used[slot] = true
+	volName = fmt.Sprintf("runway-repo-%s-%d", repoKey, slot)
+	c.repoVolIndex[volName] = struct {
+		repoKey string
+		slot    int
+	}{repoKey: repoKey, slot: slot}
+	return volName, slot
+}
+
+// ReleaseRepoCacheSlot releases the concurrency lease on a repo cache volume without deleting it.
+func (c *CacheManager) ReleaseRepoCacheSlot(volName string) {
+	if volName == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	info, ok := c.repoVolIndex[volName]
+	if !ok {
+		return
+	}
+	if used := c.repoSlots[info.repoKey]; used != nil {
+		delete(used, info.slot)
+	}
+	delete(c.repoVolIndex, volName)
+}
+
+// IsVolumeLeased returns true when a DinD or repo cache volume is currently leased by an active job.
 func (c *CacheManager) IsVolumeLeased(volName string) bool {
 	if volName == "" {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, ok := c.dindVolIndex[volName]
+	if _, ok := c.dindVolIndex[volName]; ok {
+		return true
+	}
+	_, ok := c.repoVolIndex[volName]
 	return ok
+}
+
+// PrepareCachedGitDir cleans stale Git locks/credentials/hooks and validates repo health in dir.
+// If the existing .git directory is corrupted, only contents of dir are removed cleanly.
+func PrepareCachedGitDir(dir string) {
+	gitDir := filepath.Join(dir, ".git")
+	info, err := os.Stat(gitDir)
+	if err != nil || !info.IsDir() {
+		return
+	}
+	_ = filepath.WalkDir(gitDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".lock") {
+			_ = os.Remove(path)
+		}
+		return nil
+	})
+	for _, cfgKey := range []string{"http.https://github.com/.extraheader", "credential.helper", "core.hooksPath"} {
+		_ = exec.Command("git", "-C", dir, "config", "--unset-all", cfgKey).Run()
+	}
+	hooksDir := filepath.Join(gitDir, "hooks")
+	if entries, hErr := os.ReadDir(hooksDir); hErr == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() && !strings.HasSuffix(ent.Name(), ".sample") {
+				_ = os.Remove(filepath.Join(hooksDir, ent.Name()))
+			}
+		}
+	}
+	if err := exec.Command("git", "-C", dir, "rev-parse", "--is-inside-work-tree").Run(); err != nil {
+		if entries, rErr := os.ReadDir(dir); rErr == nil {
+			for _, ent := range entries {
+				_ = os.RemoveAll(filepath.Join(dir, ent.Name()))
+			}
+		}
+	}
 }
 
 // ForgetVolume removes cached host presence and permission healing state when a volume is deleted.

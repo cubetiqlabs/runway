@@ -369,6 +369,8 @@ func (s *WebhookService) onJobQueued(ctx context.Context, ev *github.WorkflowJob
 		MatchedPolicyID:    decision.PolicyID,
 		ModerationDecision: string(decision.Action),
 		ModerationReason:   decision.Reason,
+		MaxDownloadMbps:    decision.MaxDownloadMbps,
+		MaxUploadMbps:      decision.MaxUploadMbps,
 		QueuedAt:           queuedAt,
 	}
 

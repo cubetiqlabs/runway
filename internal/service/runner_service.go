@@ -143,11 +143,12 @@ func (s *RunnerService) SeedDefaultPools(ctx context.Context) error {
 			RunnerGroupID:  1,
 			Provider:       s.cfg.Orchestrator.Provider,
 			ContainerImage: s.cfg.Orchestrator.DefaultImage,
-			BuildProfile:   "fast",
-			CacheEnabled:   true,
-			CacheScope:     "repo",
-			CacheMaxGB:     20,
-			SandboxMode:    "auto",
+			BuildProfile:      "fast",
+			CacheEnabled:      true,
+			CacheScope:        "repo",
+			CacheMaxGB:        20,
+			ImageCacheEnabled: true,
+			SandboxMode:       "auto",
 			Enabled:        true,
 		},
 		{
@@ -166,11 +167,12 @@ func (s *RunnerService) SeedDefaultPools(ctx context.Context) error {
 			RunnerGroupID:  1,
 			Provider:       s.cfg.Orchestrator.Provider,
 			ContainerImage: s.cfg.Orchestrator.DefaultImage,
-			BuildProfile:   "ultra",
-			CacheEnabled:   true,
-			CacheScope:     "repo",
-			CacheMaxGB:     40,
-			SandboxMode:    "auto",
+			BuildProfile:      "ultra",
+			CacheEnabled:      true,
+			CacheScope:        "repo",
+			CacheMaxGB:        40,
+			ImageCacheEnabled: true,
+			SandboxMode:       "auto",
 			Enabled:        true,
 		},
 	}
@@ -316,6 +318,8 @@ func (s *RunnerService) UpdatePool(ctx context.Context, p *domain.RunnerPool, ac
 	if p.CacheMaxGB > 0 {
 		existing.CacheMaxGB = p.CacheMaxGB
 	}
+	existing.RepoCacheEnabled = p.RepoCacheEnabled
+	existing.ImageCacheEnabled = p.ImageCacheEnabled
 	if p.SandboxMode != "" {
 		existing.SandboxMode = strings.ToLower(strings.TrimSpace(p.SandboxMode))
 	}
