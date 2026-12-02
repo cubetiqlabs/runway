@@ -154,8 +154,16 @@ func (m *memRunnerRepo) GetByName(_ context.Context, name string) (*domain.Runne
 func (m *memRunnerRepo) List(context.Context, domain.RunnerFilter) ([]domain.Runner, int, error) {
 	return nil, 0, nil
 }
-func (m *memRunnerRepo) ListByStatus(context.Context, domain.RunnerStatus) ([]domain.Runner, error) {
-	return nil, nil
+func (m *memRunnerRepo) ListByStatus(_ context.Context, status domain.RunnerStatus) ([]domain.Runner, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []domain.Runner
+	for _, rn := range m.runners {
+		if rn.Status == status {
+			out = append(out, *rn)
+		}
+	}
+	return out, nil
 }
 func (m *memRunnerRepo) ListActiveByProvider(context.Context, string) ([]domain.Runner, error) {
 	return nil, nil
@@ -176,6 +184,22 @@ func (m *memRunnerRepo) CountActiveInPool(_ context.Context, poolID uuid.UUID) (
 }
 func (m *memRunnerRepo) FindStaleRunners(context.Context, time.Time, time.Time) ([]domain.Runner, error) {
 	return nil, nil
+}
+func (m *memRunnerRepo) DeleteByStatuses(_ context.Context, statuses []domain.RunnerStatus) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	allowed := make(map[domain.RunnerStatus]struct{}, len(statuses))
+	for _, st := range statuses {
+		allowed[st] = struct{}{}
+	}
+	var deleted int64
+	for id, rn := range m.runners {
+		if _, ok := allowed[rn.Status]; ok {
+			delete(m.runners, id)
+			deleted++
+		}
+	}
+	return deleted, nil
 }
 
 func (m *memRunnerRepo) terminateOldestActive() {
@@ -378,6 +402,9 @@ func (m *memAgentRepo) CountAvailableSlotsForPool(context.Context, domain.Runner
 	return m.freeSlots, m.onlineAgents, nil
 }
 func (m *memAgentRepo) FailTasksForOfflineAgents(context.Context) ([]domain.AgentTask, error) {
+	return nil, nil
+}
+func (m *memAgentRepo) FailStaleTasksForAgent(context.Context, uuid.UUID, []uuid.UUID, time.Time, string) ([]domain.AgentTask, error) {
 	return nil, nil
 }
 func (m *memAgentRepo) SetPendingCommand(context.Context, uuid.UUID, json.RawMessage) error {

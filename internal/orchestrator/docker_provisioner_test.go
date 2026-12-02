@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -832,6 +833,12 @@ func TestDockerProvisionerCacheInspectAndPrune(t *testing.T) {
 					{"Size": int64(64 * 1024 * 1024), "InUse": false},
 				},
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/volumes":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ContainersDeleted": []string{}, "SpaceReclaimed": int64(0)})
+		case r.Method == http.MethodPost && r.URL.Path == "/volumes/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"VolumesDeleted": []string{}, "SpaceReclaimed": int64(0)})
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/volumes/"):
 			deletedVolumes = append(deletedVolumes, strings.TrimPrefix(r.URL.Path, "/volumes/"))
 			w.WriteHeader(http.StatusNoContent)
@@ -977,6 +984,12 @@ func TestDockerProvisionerRepoAndImageCachingAndGVisorFallback(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/images/prune":
 			prunedQueries = append(prunedQueries, r.URL.RawQuery)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ImagesDeleted": []any{map[string]any{"Deleted": "sha256:img"}}, "SpaceReclaimed": int64(10 * 1024 * 1024)})
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ContainersDeleted": []string{}, "SpaceReclaimed": int64(0)})
+		case r.Method == http.MethodPost && r.URL.Path == "/volumes/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"VolumesDeleted": []string{}, "SpaceReclaimed": int64(0)})
+		case r.Method == http.MethodGet && r.URL.Path == "/volumes":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{}})
 		case r.Method == http.MethodPost && r.URL.Path == "/build/prune":
 			_ = json.NewEncoder(w).Encode(map[string]any{"SpaceReclaimed": int64(0)})
 		case r.Method == http.MethodGet && r.URL.Path == "/system/df":
@@ -1086,5 +1099,81 @@ func TestDockerProvisionerRepoAndImageCachingAndGVisorFallback(t *testing.T) {
 	}
 	if len(prunedQueries) == 0 || !strings.Contains(prunedQueries[0], "false") {
 		t.Fatalf("expected pruneDockerImages query to include dangling=false, got %v", prunedQueries)
+	}
+}
+
+func TestDockerProvisionerMountpointFallbackAndFullReclaim(t *testing.T) {
+	tmpVol := t.TempDir()
+	// Write a 2 MiB file to verify mountpoint size fallback when /system/df returns -1 / fails.
+	data := make([]byte, 2*1024*1024)
+	if err := os.WriteFile(tmpVol+"/cache.bin", data, 0o600); err != nil {
+		t.Fatalf("write cache file: %v", err)
+	}
+
+	var pruneContainersCalled, pruneVolumesCalled, buildAllCalled, rmContainerVParam bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/system/df":
+			w.WriteHeader(http.StatusInternalServerError)
+		case r.Method == http.MethodGet && r.URL.Path == "/volumes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Volumes": []map[string]any{
+					{"Name": "runway-cache-testvol", "Mountpoint": tmpVol, "UsageData": map[string]any{"Size": int64(-1)}},
+					{"Name": "runway-work-stale1", "UsageData": map[string]any{"Size": int64(5 * 1024 * 1024)}},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/prune":
+			pruneContainersCalled = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"ContainersDeleted": []string{"c1"}, "SpaceReclaimed": int64(3 * 1024 * 1024)})
+		case r.Method == http.MethodPost && r.URL.Path == "/volumes/prune":
+			pruneVolumesCalled = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"VolumesDeleted": []string{"anon1"}, "SpaceReclaimed": int64(4 * 1024 * 1024)})
+		case r.Method == http.MethodPost && r.URL.Path == "/images/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ImagesDeleted": []any{map[string]any{"Deleted": "sha256:x"}}, "SpaceReclaimed": int64(1 * 1024 * 1024)})
+		case r.Method == http.MethodPost && r.URL.Path == "/build/prune":
+			if r.URL.Query().Get("all") == "true" {
+				buildAllCalled = true
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"SpaceReclaimed": int64(1 * 1024 * 1024)})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/volumes/"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/containers/"):
+			if r.URL.Query().Get("v") == "1" {
+				rmContainerVParam = true
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer ts.Close()
+
+	prov := NewDockerProvisioner(ts.URL)
+	usage, err := prov.InspectCacheUsage(context.Background())
+	if err != nil {
+		t.Fatalf("InspectCacheUsage with mountpoint fallback failed: %v", err)
+	}
+	if usage.BuildCacheMB < 7 || usage.CacheVolumeCount != 2 {
+		t.Fatalf("expected BuildCacheMB >= 7 (2MB mountpoint + 5MB work vol) and 2 vols, got %+v", usage)
+	}
+
+	rep, err := prov.PruneCache(context.Background(), "all")
+	if err != nil {
+		t.Fatalf("PruneCache failed: %v", err)
+	}
+	if !pruneContainersCalled || !pruneVolumesCalled || !buildAllCalled {
+		t.Fatalf("expected containers/prune, volumes/prune, and build/prune?all=true called; got c=%v v=%v b=%v", pruneContainersCalled, pruneVolumesCalled, buildAllCalled)
+	}
+	// 3MB containers + 2MB runway-cache + 5MB runway-work + 1MB images + 4MB anon volumes + 1MB buildkit >= 16MB
+	if rep.VolumesRemoved != 3 || rep.FreedMB < 16 {
+		t.Fatalf("expected 3 volumes removed and >=16 MB freed, got %+v", rep)
+	}
+
+	if err := prov.removeContainer(context.Background(), "cid-123"); err != nil {
+		t.Fatalf("removeContainer failed: %v", err)
+	}
+	if !rmContainerVParam {
+		t.Fatal("expected removeContainer to pass v=1 so anonymous DinD volumes are deleted")
 	}
 }

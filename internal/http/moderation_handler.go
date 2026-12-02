@@ -225,6 +225,7 @@ func (h *ModerationHandler) EventSummary(c fiber.Ctx) error {
 
 func (h *ModerationHandler) PruneEvents(c fiber.Ctx) error {
 	var req struct {
+		All            bool   `json:"all"`
 		OlderThanDays  int    `json:"older_than_days"`
 		OlderThanHours int    `json:"older_than_hours"`
 		Before         string `json:"before"`
@@ -237,6 +238,8 @@ func (h *ModerationHandler) PruneEvents(c fiber.Ctx) error {
 
 	var cutoff time.Time
 	switch {
+	case req.All:
+		cutoff = time.Now().UTC()
 	case strings.TrimSpace(req.Before) != "":
 		parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(req.Before))
 		if err != nil {
@@ -248,10 +251,11 @@ func (h *ModerationHandler) PruneEvents(c fiber.Ctx) error {
 	case req.OlderThanDays > 0:
 		cutoff = time.Now().UTC().AddDate(0, 0, -req.OlderThanDays)
 	default:
-		return sendError(c, fiber.StatusBadRequest, "bad_request", "older_than_days, older_than_hours, or before is required")
+		return sendError(c, fiber.StatusBadRequest, "bad_request", "all, older_than_days, older_than_hours, or before is required")
 	}
 
 	res, err := h.dashboardSvc.PruneEvents(c.Context(), domain.EventPruneOptions{
+		All:      req.All,
 		Before:   cutoff,
 		Category: strings.TrimSpace(req.Category),
 		Severity: strings.TrimSpace(req.Severity),

@@ -143,6 +143,23 @@ func (h *FleetHandler) TerminateRunner(c fiber.Ctx) error {
 	return c.JSON(fiber.Map{"ok": true})
 }
 
+func (h *FleetHandler) ClearRunners(c fiber.Ctx) error {
+	var req struct {
+		Scope     string `json:"scope"`
+		ClearLogs bool   `json:"clear_logs"`
+	}
+	if len(c.Body()) > 0 {
+		if err := c.Bind().Body(&req); err != nil {
+			return sendError(c, fiber.StatusBadRequest, "bad_request", "invalid fleet clear payload")
+		}
+	}
+	res, err := h.runnerSvc.ClearRunners(c.Context(), req.Scope, req.ClearLogs, currentUser(c), c.IP())
+	if err != nil {
+		return err
+	}
+	return c.JSON(res)
+}
+
 func (h *FleetHandler) ListInstallations(c fiber.Ctx) error {
 	page := parsePage(c)
 	filter := domain.InstallationFilter{

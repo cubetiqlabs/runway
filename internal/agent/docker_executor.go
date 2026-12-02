@@ -19,6 +19,8 @@ type DockerExecutor struct {
 	usageMu       sync.Mutex
 	cachedUsage   CacheUsageReport
 	cachedUsageAt time.Time
+	refreshing    bool
+	refreshDone   chan struct{}
 }
 
 func NewDockerExecutor(dockerHost string, opts orchestrator.DockerOptions) *DockerExecutor {
@@ -36,35 +38,77 @@ func (e *DockerExecutor) CacheStats() (hits, misses int64) {
 	return e.prov.CacheStats()
 }
 
-func (e *DockerExecutor) InspectCache(ctx context.Context) CacheUsageReport {
+// TriggerCacheRefresh starts an asynchronous cache usage inspection with a 90s detached timeout
+// so slow Docker /system/df calls finish reliably without stalling agent heartbeats or caching zeros.
+func (e *DockerExecutor) TriggerCacheRefresh() chan struct{} {
 	e.usageMu.Lock()
-	if !e.cachedUsageAt.IsZero() && time.Since(e.cachedUsageAt) < 60*time.Second {
-		cached := e.cachedUsage
+	if e.refreshing && e.refreshDone != nil {
+		done := e.refreshDone
 		e.usageMu.Unlock()
-		return cached
+		return done
 	}
+	done := make(chan struct{})
+	e.refreshing = true
+	e.refreshDone = done
 	e.usageMu.Unlock()
 
-	usage, err := e.prov.InspectCacheUsage(ctx)
-	if err != nil {
+	go func() {
+		defer func() {
+			e.usageMu.Lock()
+			e.refreshing = false
+			close(done)
+			e.usageMu.Unlock()
+		}()
+		bgCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		usage, err := e.prov.InspectCacheUsage(bgCtx)
+		cancel()
+		if err != nil {
+			return
+		}
+		rep := CacheUsageReport{
+			BuildCacheMB:       usage.BuildCacheMB,
+			RepoCacheMB:        usage.RepoCacheMB,
+			DinDCacheMB:        usage.DinDCacheMB,
+			DockerImagesMB:     usage.DockerImagesMB,
+			DockerBuildCacheMB: usage.DockerBuildCacheMB,
+			CacheVolumeCount:   usage.CacheVolumeCount,
+			ImagesCount:        usage.ImagesCount,
+			ContainersRunning:  usage.ContainersRunning,
+		}
 		e.usageMu.Lock()
+		e.cachedUsage = rep
+		e.cachedUsageAt = time.Now()
+		e.usageMu.Unlock()
+	}()
+	return done
+}
+
+func (e *DockerExecutor) InspectCache(ctx context.Context) CacheUsageReport {
+	e.usageMu.Lock()
+	hasPrior := !e.cachedUsageAt.IsZero()
+	if hasPrior && time.Since(e.cachedUsageAt) < 60*time.Second {
 		cached := e.cachedUsage
 		e.usageMu.Unlock()
 		return cached
 	}
-	rep := CacheUsageReport{
-		BuildCacheMB:       usage.BuildCacheMB,
-		RepoCacheMB:        usage.RepoCacheMB,
-		DinDCacheMB:        usage.DinDCacheMB,
-		DockerImagesMB:     usage.DockerImagesMB,
-		DockerBuildCacheMB: usage.DockerBuildCacheMB,
-		CacheVolumeCount:   usage.CacheVolumeCount,
-		ImagesCount:        usage.ImagesCount,
-		ContainersRunning:  usage.ContainersRunning,
+	cached := e.cachedUsage
+	e.usageMu.Unlock()
+
+	done := e.TriggerCacheRefresh()
+	if hasPrior {
+		return cached
 	}
+
+	waitTimer := time.NewTimer(3 * time.Second)
+	defer waitTimer.Stop()
+	select {
+	case <-done:
+	case <-waitTimer.C:
+	case <-ctx.Done():
+	}
+
 	e.usageMu.Lock()
-	e.cachedUsage = rep
-	e.cachedUsageAt = time.Now()
+	rep := e.cachedUsage
 	e.usageMu.Unlock()
 	return rep
 }
@@ -74,6 +118,7 @@ func (e *DockerExecutor) PruneCache(ctx context.Context, scope string) (CachePru
 	e.usageMu.Lock()
 	e.cachedUsageAt = time.Time{}
 	e.usageMu.Unlock()
+	e.TriggerCacheRefresh()
 	if err != nil {
 		return CachePruneReport{Scope: scope}, err
 	}

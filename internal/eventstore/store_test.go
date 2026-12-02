@@ -335,4 +335,22 @@ func TestEventTimelineAndPrune(t *testing.T) {
 	if len(chQueries) < 2 || !strings.Contains(chQueries[1], "ALTER TABLE runway.events DELETE WHERE") {
 		t.Fatalf("unexpected ClickHouse prune queries: %v", chQueries)
 	}
+
+	chQueries = nil
+	allDeleted, err := ch.Prune(context.Background(), domain.EventPruneOptions{All: true})
+	if err != nil || allDeleted != 42 {
+		t.Fatalf("expected 42 deleted on ClickHouse full reset, got %d err=%v", allDeleted, err)
+	}
+	if len(chQueries) < 2 || !strings.Contains(chQueries[1], "TRUNCATE TABLE IF EXISTS runway.events") {
+		t.Fatalf("expected TRUNCATE TABLE on unfiltered All reset, got %v", chQueries)
+	}
+
+	chQueries = nil
+	catDeleted, err := ch.Prune(context.Background(), domain.EventPruneOptions{All: true, Category: "runner_log"})
+	if err != nil || catDeleted != 42 {
+		t.Fatalf("expected 42 deleted on ClickHouse category All reset, got %d err=%v", catDeleted, err)
+	}
+	if len(chQueries) < 2 || !strings.Contains(chQueries[1], "category = {category:String}") || strings.Contains(chQueries[1], "occurred_at <") {
+		t.Fatalf("expected category-only DELETE on filtered All reset, got %v", chQueries)
+	}
 }

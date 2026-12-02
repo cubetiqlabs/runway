@@ -135,6 +135,9 @@ func (r *drainAgentRepo) CountAvailableSlotsForPool(context.Context, domain.Runn
 func (r *drainAgentRepo) FailTasksForOfflineAgents(context.Context) ([]domain.AgentTask, error) {
 	return nil, nil
 }
+func (r *drainAgentRepo) FailStaleTasksForAgent(context.Context, uuid.UUID, []uuid.UUID, time.Time, string) ([]domain.AgentTask, error) {
+	return nil, nil
+}
 func (r *drainAgentRepo) SetPendingCommand(_ context.Context, agentID uuid.UUID, cmd json.RawMessage) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -281,5 +284,42 @@ func TestAgentCachePruneLifecycle(t *testing.T) {
 	}
 	if hbAfter.PruneCache != nil {
 		t.Fatalf("expected pending prune command cleared after ReportCachePruned, got %+v", hbAfter.PruneCache)
+	}
+}
+
+func TestClearRunnersAndRunnerLogs(t *testing.T) {
+	ctx := context.Background()
+	runnerRepo := newMemRunnerRepo()
+	jobRepo := newMemJobRepo()
+	agentRepo := newDrainAgentRepo()
+	auditRepo := noopAuditRepo{}
+	cfg := &config.Config{Orchestrator: config.OrchestratorConfig{Provider: "simulated", WorkerCount: 1, QueueSize: 8}}
+	orch := orchestrator.NewOrchestrator(cfg.Orchestrator, zap.NewNop(), runnerRepo, jobRepo, auditRepo, agentRepo, nil)
+
+	runnerSvc := NewRunnerService(cfg, nil, nil, nil, runnerRepo, auditRepo, orch)
+
+	rDone := &domain.Runner{Name: "r-done", Provider: "simulated", Status: domain.RunnerTerminated, Ephemeral: true}
+	rActive := &domain.Runner{Name: "r-active", Provider: "simulated", Status: domain.RunnerOnline, Ephemeral: true}
+	_ = runnerRepo.Create(ctx, rDone)
+	_ = runnerRepo.Create(ctx, rActive)
+
+	admin := &domain.User{ID: uuid.New(), Email: "admin@runway.dev", Role: domain.RoleAdmin}
+
+	// Inactive scope removes terminated runner while keeping active runner.
+	resInactive, err := runnerSvc.ClearRunners(ctx, "inactive", false, admin, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("ClearRunners inactive failed: %v", err)
+	}
+	if resInactive.RunnersDeleted != 1 || resInactive.RunnersTerminated != 0 {
+		t.Fatalf("unexpected inactive clear result: %+v", resInactive)
+	}
+
+	// All scope terminates remaining active runner and removes it.
+	resAll, err := runnerSvc.ClearRunners(ctx, "all", false, admin, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("ClearRunners all failed: %v", err)
+	}
+	if resAll.RunnersTerminated != 1 || resAll.RunnersDeleted != 1 {
+		t.Fatalf("unexpected all clear result: %+v", resAll)
 	}
 }

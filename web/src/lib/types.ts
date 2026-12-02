@@ -445,8 +445,16 @@ export interface EventSummary {
 }
 
 export interface EventPruneResult {
+  all?: boolean
   deleted: number
   before: string
   category?: string
   severity?: string
+}
+
+export interface RunnerFleetClearResult {
+  scope: string
+  runners_deleted: number
+  runners_terminated: number
+  logs_deleted: number
 }

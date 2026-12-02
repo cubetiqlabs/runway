@@ -448,18 +448,46 @@ func (b *ClickHouseBackend) GetSummary(ctx context.Context, since time.Time) (*d
 }
 
 func (b *ClickHouseBackend) Prune(ctx context.Context, opts domain.EventPruneOptions) (int64, error) {
-	if opts.Before.IsZero() {
-		return 0, fmt.Errorf("%w: prune cutoff timestamp is required", domain.ErrValidation)
+	cat := strings.TrimSpace(opts.Category)
+	sev := strings.TrimSpace(opts.Severity)
+	hasCat := cat != "" && cat != "all"
+	hasSev := sev != "" && sev != "all"
+
+	if opts.All && !hasCat && !hasSev {
+		var total int64
+		countSQL := fmt.Sprintf("SELECT count() AS cnt FROM %s.events FORMAT JSON", b.database)
+		if countRaw, err := b.execQuery(ctx, countSQL, nil, false); err == nil {
+			var resp struct {
+				Data []struct {
+					Cnt json.Number `json:"cnt"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(countRaw, &resp) == nil && len(resp.Data) > 0 {
+				if n, convErr := resp.Data[0].Cnt.Int64(); convErr == nil {
+					total = n
+				}
+			}
+		}
+		if _, err := b.execQuery(ctx, fmt.Sprintf("TRUNCATE TABLE IF EXISTS %s.events", b.database), nil, false); err != nil {
+			return 0, fmt.Errorf("clickhouse truncate events: %w", err)
+		}
+		return total, nil
 	}
-	params := map[string]string{
-		"param_before": opts.Before.UTC().Format("2006-01-02 15:04:05.000"),
+
+	params := map[string]string{}
+	var conds []string
+	if !opts.All {
+		if opts.Before.IsZero() {
+			return 0, fmt.Errorf("%w: prune cutoff timestamp is required", domain.ErrValidation)
+		}
+		params["param_before"] = opts.Before.UTC().Format("2006-01-02 15:04:05.000")
+		conds = append(conds, "occurred_at < parseDateTime64BestEffort({before:String}, 3, 'UTC')")
 	}
-	conds := []string{"occurred_at < parseDateTime64BestEffort({before:String}, 3, 'UTC')"}
-	if cat := strings.TrimSpace(opts.Category); cat != "" && cat != "all" {
+	if hasCat {
 		params["param_category"] = cat
 		conds = append(conds, "category = {category:String}")
 	}
-	if sev := strings.TrimSpace(opts.Severity); sev != "" && sev != "all" {
+	if hasSev {
 		params["param_severity"] = sev
 		conds = append(conds, "severity = {severity:String}")
 	}

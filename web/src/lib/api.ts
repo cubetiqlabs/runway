@@ -17,6 +17,7 @@ import type {
   PolicyAction,
   RegisterAgentResponse,
   Runner,
+  RunnerFleetClearResult,
   RunnerPool,
   User,
   WebhookDelivery,
@@ -139,6 +140,11 @@ export const api = {
     request<Runner>(`/api/v1/runners/${id}/drain`, { method: "POST" }),
   terminateRunner: (id: string) =>
     request<{ ok: boolean }>(`/api/v1/runners/${id}/terminate`, { method: "POST" }),
+  clearRunners: (payload: { scope?: "inactive" | "all"; clear_logs?: boolean }) =>
+    request<RunnerFleetClearResult>("/api/v1/runners/clear", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   listJobs: (params: ListQueryParams = {}, signal?: AbortSignal) =>
     request<PageResponse<WorkflowJob>>(`/api/v1/jobs${buildQuery(params, 25)}`, { signal }),
@@ -209,6 +215,7 @@ export const api = {
       signal,
     }),
   pruneEvents: (payload: {
+    all?: boolean
     older_than_days?: number
     older_than_hours?: number
     before?: string

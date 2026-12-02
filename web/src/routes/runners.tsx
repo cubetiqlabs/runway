@@ -10,6 +10,9 @@ import {
   Copy01Icon,
 } from "@hugeicons/core-free-icons"
 import { Button } from "@/components/ui/button"
+import { Field, FieldLabel } from "@/components/ui/field"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Switch } from "@/components/ui/switch"
 import {
   Dialog,
   DialogContent,
@@ -53,6 +56,9 @@ function RunnersPage() {
   const [sortDir, setSortDir] = useState<SortDirection>("desc")
   const [confirmTarget, setConfirmTarget] = useState<Runner | null>(null)
   const [logsTarget, setLogsTarget] = useState<Runner | null>(null)
+  const [clearOpen, setClearOpen] = useState(false)
+  const [clearScope, setClearScope] = useState<"inactive" | "all">("inactive")
+  const [clearLogs, setClearLogs] = useState(true)
 
   const queryParams = useMemo(
     () => ({
@@ -119,6 +125,22 @@ function RunnersPage() {
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Failed to terminate runner")
+    },
+  })
+
+  const clearMutation = useMutation({
+    mutationFn: () => api.clearRunners({ scope: clearScope, clear_logs: clearLogs }),
+    onSuccess: (res) => {
+      toast.success(
+        `Cleared ${res.runners_deleted.toLocaleString()} runners${res.runners_terminated ? ` (${res.runners_terminated} terminated)` : ""}${res.logs_deleted ? ` and ${res.logs_deleted.toLocaleString()} log entries` : ""}`
+      )
+      setClearOpen(false)
+      void queryClient.invalidateQueries({ queryKey: ["runners"] })
+      void queryClient.invalidateQueries({ queryKey: ["events"] })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.overview })
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to clear runner fleet")
     },
   })
 
@@ -224,16 +246,27 @@ function RunnersPage() {
             Inspect active ephemeral runners, drain capacity safely, view logs, or force-terminate instances.
           </p>
         </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={runnersQuery.isFetching}
-          onClick={() => void runnersQuery.refetch()}
-        >
-          <HugeiconsIcon icon={RefreshIcon} strokeWidth={2} />
-          <span>{runnersQuery.isFetching ? "Refreshing..." : "Refresh"}</span>
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setClearOpen(true)}
+          >
+            <HugeiconsIcon icon={Delete02Icon} strokeWidth={2} />
+            <span>Clear Fleet</span>
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={runnersQuery.isFetching}
+            onClick={() => void runnersQuery.refetch()}
+          >
+            <HugeiconsIcon icon={RefreshIcon} strokeWidth={2} />
+            <span>{runnersQuery.isFetching ? "Refreshing..." : "Refresh"}</span>
+          </Button>
+        </div>
       </div>
 
       <DataTable
@@ -375,6 +408,71 @@ function RunnersPage() {
               Close
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={clearOpen} onOpenChange={setClearOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Clear Runner Fleet &amp; Logs</DialogTitle>
+            <DialogDescription>
+              Remove historical runner records and persisted runner stdout/stderr logs to reclaim disk space.
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              clearMutation.mutate()
+            }}
+            className="space-y-3 text-xs"
+          >
+            <Field>
+              <FieldLabel htmlFor="clear-fleet-scope">Runner Records Scope</FieldLabel>
+              <Select
+                value={clearScope}
+                onValueChange={(v) => setClearScope((v as "inactive" | "all") || "inactive")}
+              >
+                <SelectTrigger id="clear-fleet-scope" className="h-8 w-full text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="inactive">Inactive Only (Terminated &amp; Offline)</SelectItem>
+                  <SelectItem value="all">All Runners (Terminate Active &amp; Clear All)</SelectItem>
+                </SelectContent>
+              </Select>
+            </Field>
+
+            <div className="flex items-center justify-between border border-border px-3 py-2">
+              <div>
+                <FieldLabel htmlFor="clear-fleet-logs">Clear Runner Logs</FieldLabel>
+                <p className="text-[11px] text-muted-foreground">
+                  Delete all stored <code className="font-mono">runner_log</code> entries from EventStore.
+                </p>
+              </div>
+              <Switch
+                id="clear-fleet-logs"
+                checked={clearLogs}
+                onCheckedChange={(checked) => setClearLogs(checked)}
+              />
+            </div>
+
+            <p className="border border-destructive/30 bg-destructive/5 px-2.5 py-2 text-[11px] text-muted-foreground">
+              {clearScope === "all"
+                ? "All active runners will be terminated immediately and every runner record will be deleted."
+                : "Terminated and offline runner history records will be deleted. Running jobs are unaffected."}
+              {clearLogs ? " All persisted runner logs will also be permanently deleted." : ""}
+            </p>
+
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setClearOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="destructive" disabled={clearMutation.isPending}>
+                {clearMutation.isPending ? "Clearing..." : "Clear Runner Fleet"}
+              </Button>
+            </DialogFooter>
+          </form>
         </DialogContent>
       </Dialog>
 

@@ -435,18 +435,36 @@ func (b *PostgresBackend) GetSummary(ctx context.Context, since time.Time) (*dom
 }
 
 func (b *PostgresBackend) Prune(ctx context.Context, opts domain.EventPruneOptions) (int64, error) {
-	if opts.Before.IsZero() {
-		return 0, fmt.Errorf("%w: prune cutoff timestamp is required", domain.ErrValidation)
+	cat := strings.TrimSpace(opts.Category)
+	sev := strings.TrimSpace(opts.Severity)
+	hasCat := cat != "" && cat != "all"
+	hasSev := sev != "" && sev != "all"
+
+	if opts.All && !hasCat && !hasSev {
+		var total int64
+		if err := b.db.QueryRowContext(ctx, "SELECT COUNT(*)::BIGINT FROM events").Scan(&total); err != nil {
+			return 0, fmt.Errorf("postgres count events before truncate: %w", err)
+		}
+		if _, err := b.db.ExecContext(ctx, "TRUNCATE TABLE events"); err != nil {
+			return 0, fmt.Errorf("postgres truncate events: %w", err)
+		}
+		return total, nil
 	}
+
 	var conds []string
 	var args []any
-	args = append(args, opts.Before.UTC())
-	conds = append(conds, "occurred_at < $1")
-	if cat := strings.TrimSpace(opts.Category); cat != "" && cat != "all" {
+	if !opts.All {
+		if opts.Before.IsZero() {
+			return 0, fmt.Errorf("%w: prune cutoff timestamp is required", domain.ErrValidation)
+		}
+		args = append(args, opts.Before.UTC())
+		conds = append(conds, fmt.Sprintf("occurred_at < $%d", len(args)))
+	}
+	if hasCat {
 		args = append(args, cat)
 		conds = append(conds, fmt.Sprintf("category = $%d", len(args)))
 	}
-	if sev := strings.TrimSpace(opts.Severity); sev != "" && sev != "all" {
+	if hasSev {
 		args = append(args, sev)
 		conds = append(conds, fmt.Sprintf("severity = $%d", len(args)))
 	}

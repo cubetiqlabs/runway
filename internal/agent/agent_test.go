@@ -404,3 +404,31 @@ func TestAgentPrunesImagesAndDinDCacheOnDrain(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+func TestDockerExecutorInspectCacheBackgroundRefresh(t *testing.T) {
+	var dfCalls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/system/df" {
+			dfCalls.Add(1)
+			// Delay slightly so quick 3s wait succeeds or second call warms cache without caching zeros on error.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Images": []map[string]any{{"Size": int64(120 * 1024 * 1024)}},
+				"Volumes": []map[string]any{
+					{"Name": "runway-cache-r-1", "UsageData": map[string]any{"Size": int64(64 * 1024 * 1024)}},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	exec := NewDockerExecutor(ts.URL, orchestrator.DockerOptions{CacheEnabled: true})
+	rep := exec.InspectCache(context.Background())
+	if rep.BuildCacheMB != 64 || rep.DockerImagesMB != 120 {
+		t.Fatalf("expected background refresh to populate cache report (64MB/120MB), got %+v", rep)
+	}
+	if dfCalls.Load() != 1 {
+		t.Fatalf("expected 1 /system/df call, got %d", dfCalls.Load())
+	}
+}

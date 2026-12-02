@@ -98,12 +98,16 @@ func (s *DashboardService) GetEventSummary(ctx context.Context, since time.Time)
 }
 
 func (s *DashboardService) PruneEvents(ctx context.Context, opts domain.EventPruneOptions, actor *domain.User, ip string) (*domain.EventPruneResult, error) {
-	if opts.Before.IsZero() {
+	if opts.All && opts.Before.IsZero() {
+		opts.Before = time.Now().UTC()
+	}
+	if !opts.All && opts.Before.IsZero() {
 		return nil, fmt.Errorf("%w: valid prune cutoff timestamp is required", domain.ErrValidation)
 	}
 	es := s.getEventStore()
 	if es == nil {
 		return &domain.EventPruneResult{
+			All:      opts.All,
 			Deleted:  0,
 			Before:   opts.Before.UTC(),
 			Category: opts.Category,
@@ -119,6 +123,7 @@ func (s *DashboardService) PruneEvents(ctx context.Context, opts domain.EventPru
 	}
 	if s.auditRepo != nil {
 		meta, _ := json.Marshal(map[string]any{
+			"all":      opts.All,
 			"before":   opts.Before.UTC().Format(time.RFC3339),
 			"category": opts.Category,
 			"severity": opts.Severity,
@@ -139,6 +144,7 @@ func (s *DashboardService) PruneEvents(ctx context.Context, opts domain.EventPru
 		_ = s.auditRepo.AppendAuditLog(ctx, entry)
 	}
 	return &domain.EventPruneResult{
+		All:      opts.All,
 		Deleted:  deleted,
 		Before:   opts.Before.UTC(),
 		Category: opts.Category,

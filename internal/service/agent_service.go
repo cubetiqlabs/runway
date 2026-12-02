@@ -413,6 +413,7 @@ type AgentHeartbeatInput struct {
 	MemoryMB       int                          `json:"memory_mb"`
 	MaxConcurrency int                          `json:"max_concurrency"`
 	ActiveJobs     int                          `json:"active_jobs"`
+	ActiveTaskIDs  []uuid.UUID                  `json:"active_task_ids,omitempty"`
 	Labels         []string                     `json:"labels"`
 	Metrics        *domain.AgentMetricsSnapshot `json:"metrics,omitempty"`
 }
@@ -465,6 +466,15 @@ func (s *AgentService) Heartbeat(ctx context.Context, agent *domain.Agent, in Ag
 	wasOffline := agent.Status == domain.AgentOffline
 	if err := s.agentRepo.UpdateHeartbeat(ctx, &update); err != nil {
 		return nil, err
+	}
+	if in.ActiveTaskIDs != nil {
+		if staleTasks, staleErr := s.agentRepo.FailStaleTasksForAgent(ctx, agent.ID, in.ActiveTaskIDs, time.Now().UTC().Add(-30*time.Second), "Task no longer active on runway-agent"); staleErr == nil {
+			s.reconcileStaleAgentTasks(ctx, staleTasks)
+		}
+	} else if in.ActiveJobs == 0 {
+		if staleTasks, staleErr := s.agentRepo.FailStaleTasksForAgent(ctx, agent.ID, nil, time.Now().UTC().Add(-60*time.Second), "Agent reported zero active jobs"); staleErr == nil {
+			s.reconcileStaleAgentTasks(ctx, staleTasks)
+		}
 	}
 	if c := s.getCache(); c != nil {
 		_ = c.DeletePrefix(ctx, "agent:detail:"+agent.ID.String()+":")
@@ -648,6 +658,29 @@ func (s *AgentService) ReportCachePruned(ctx context.Context, agent *domain.Agen
 	return nil
 }
 
+func (s *AgentService) reconcileStaleAgentTasks(ctx context.Context, tasks []domain.AgentTask) {
+	if len(tasks) == 0 {
+		return
+	}
+	for _, task := range tasks {
+		runnerStatus := domain.RunnerOffline
+		if s.jobRepo != nil {
+			if job, getErr := s.jobRepo.GetByID(ctx, task.JobID); getErr == nil && job != nil {
+				switch job.Status {
+				case domain.JobCompleted, domain.JobCancelled, domain.JobRejected:
+					runnerStatus = domain.RunnerTerminated
+				case domain.JobProvisioning:
+					_, _ = s.jobRepo.RequeueIfProvisioning(ctx, job.ID, "Task no longer active on runway-agent; requeued")
+				}
+			}
+		}
+		if s.runnerRepo != nil {
+			_ = s.runnerRepo.UpdateStatus(ctx, task.RunnerID, runnerStatus, nil, "", nil)
+		}
+	}
+	s.notifySlotFreed()
+}
+
 type ClaimedTaskPayload struct {
 	TaskID           uuid.UUID `json:"task_id"`
 	RunnerID         uuid.UUID `json:"runner_id"`
@@ -691,14 +724,21 @@ func (s *AgentService) ClaimTask(ctx context.Context, agent *domain.Agent) (*Cla
 		return nil, fmt.Errorf("decrypt task jit config: %w", err)
 	}
 
+	if s.jobRepo != nil {
+		if job, getErr := s.jobRepo.GetByID(ctx, task.JobID); getErr == nil && job != nil {
+			if job.Status == domain.JobCompleted || job.Status == domain.JobCancelled || job.Status == domain.JobRejected {
+				_, _ = s.agentRepo.CompleteTask(ctx, task.ID, agent.ID, domain.AgentTaskCancelled, "Workflow job already completed before task claim")
+				if s.runnerRepo != nil {
+					_ = s.runnerRepo.UpdateStatus(ctx, task.RunnerID, domain.RunnerTerminated, nil, "", nil)
+				}
+				return nil, nil
+			}
+			_ = s.jobRepo.UpdateModerationAndRunner(ctx, job.ID, domain.JobProvisioning, job.ModerationDecision, fmt.Sprintf("Claimed by agent %q (%s/%s)", agent.Name, agent.OS, agent.Arch), job.ModeratedBy, job.MatchedPoolID, &task.RunnerID)
+		}
+	}
 	if s.runnerRepo != nil {
 		ref := fmt.Sprintf("agent:%s:%s", agent.ID.String(), task.ID.String())
 		_ = s.runnerRepo.UpdateStatus(ctx, task.RunnerID, domain.RunnerOnline, nil, ref, &task.GitHubJobID)
-	}
-	if s.jobRepo != nil {
-		if job, getErr := s.jobRepo.GetByID(ctx, task.JobID); getErr == nil {
-			_ = s.jobRepo.UpdateModerationAndRunner(ctx, job.ID, domain.JobProvisioning, job.ModerationDecision, fmt.Sprintf("Claimed by agent %q (%s/%s)", agent.Name, agent.OS, agent.Arch), job.ModeratedBy, job.MatchedPoolID, &task.RunnerID)
-		}
 	}
 
 	return &ClaimedTaskPayload{
