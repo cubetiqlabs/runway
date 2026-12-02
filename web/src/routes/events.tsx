@@ -73,6 +73,7 @@ function EventsPage() {
   const [selectedEvent, setSelectedEvent] = useState<EventRecord | null>(null)
 
   const [pruneOpen, setPruneOpen] = useState(false)
+  const [pruneAll, setPruneAll] = useState(false)
   const [pruneDays, setPruneDays] = useState("30")
   const [pruneCategory, setPruneCategory] = useState("all")
   const [pruneSeverity, setPruneSeverity] = useState("all")
@@ -115,13 +116,18 @@ function EventsPage() {
     mutationFn: () => {
       const days = Math.max(1, Math.floor(Number(pruneDays) || 30))
       return api.pruneEvents({
-        older_than_days: days,
+        all: pruneAll || undefined,
+        older_than_days: pruneAll ? undefined : days,
         category: pruneCategory !== "all" ? pruneCategory : undefined,
         severity: pruneSeverity !== "all" ? pruneSeverity : undefined,
       })
     },
     onSuccess: (res) => {
-      toast.success(`Pruned ${res.deleted.toLocaleString()} historical events`)
+      toast.success(
+        res.all
+          ? `Reset event history (${res.deleted.toLocaleString()} events removed)`
+          : `Pruned ${res.deleted.toLocaleString()} historical events`
+      )
       setPruneOpen(false)
       void queryClient.invalidateQueries({ queryKey: ["events"] })
     },
@@ -604,27 +610,43 @@ function EventsPage() {
             className="space-y-3 text-xs"
           >
             <div className="space-y-1.5">
-              <FieldLabel htmlFor="prune-days">Delete events older than (days)</FieldLabel>
+              <FieldLabel htmlFor="prune-days">Retention Cutoff</FieldLabel>
               <div className="flex flex-wrap gap-1.5">
                 {["1", "7", "30", "90"].map((d) => (
                   <Button
                     key={d}
                     type="button"
                     size="xs"
-                    variant={pruneDays === d ? "default" : "outline"}
-                    onClick={() => setPruneDays(d)}
+                    variant={!pruneAll && pruneDays === d ? "default" : "outline"}
+                    onClick={() => {
+                      setPruneAll(false)
+                      setPruneDays(d)
+                    }}
                   >
-                    {d}d
+                    Older than {d}d
                   </Button>
                 ))}
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={pruneAll ? "destructive" : "outline"}
+                  onClick={() => setPruneAll(true)}
+                >
+                  Reset All Events
+                </Button>
               </div>
-              <Input
-                id="prune-days"
-                inputMode="numeric"
-                value={pruneDays}
-                onChange={(e) => setPruneDays(e.target.value)}
-                placeholder="30"
-              />
+              {!pruneAll && (
+                <Input
+                  id="prune-days"
+                  inputMode="numeric"
+                  value={pruneDays}
+                  onChange={(e) => {
+                    setPruneAll(false)
+                    setPruneDays(e.target.value)
+                  }}
+                  placeholder="30"
+                />
+              )}
             </div>
 
             <div className="grid gap-3 sm:grid-cols-2">
@@ -666,12 +688,22 @@ function EventsPage() {
             </div>
 
             <p className="border border-destructive/30 bg-destructive/5 px-2.5 py-2 text-[11px] text-muted-foreground">
-              Events older than{" "}
-              <strong className="text-foreground">
-                {Math.max(1, Math.floor(Number(pruneDays) || 30))} day(s)
-              </strong>{" "}
-              matching the selected scope will be permanently removed. An audit log of this prune
-              will be retained.
+              {pruneAll ? (
+                <>
+                  <strong className="text-foreground">All events</strong> matching the selected scope
+                  will be permanently deleted (unfiltered resets truncate the event table immediately
+                  to reclaim PostgreSQL/ClickHouse disk space).
+                </>
+              ) : (
+                <>
+                  Events older than{" "}
+                  <strong className="text-foreground">
+                    {Math.max(1, Math.floor(Number(pruneDays) || 30))} day(s)
+                  </strong>{" "}
+                  matching the selected scope will be permanently removed.
+                </>
+              )}{" "}
+              An audit log of this action will be retained.
             </p>
 
             <DialogFooter>
@@ -679,7 +711,11 @@ function EventsPage() {
                 Cancel
               </Button>
               <Button type="submit" variant="destructive" disabled={pruneMutation.isPending}>
-                {pruneMutation.isPending ? "Pruning..." : "Prune Event Logs"}
+                {pruneMutation.isPending
+                  ? "Pruning..."
+                  : pruneAll
+                    ? "Reset All Event Logs"
+                    : "Prune Event Logs"}
               </Button>
             </DialogFooter>
           </form>

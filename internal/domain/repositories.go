@@ -138,6 +138,7 @@ type RunnerRepository interface {
 	ListActiveByProvider(ctx context.Context, provider string) ([]Runner, error)
 	CountActiveInPool(ctx context.Context, poolID uuid.UUID) (int, error)
 	FindStaleRunners(ctx context.Context, provisioningBefore, heartbeatBefore time.Time) ([]Runner, error)
+	DeleteByStatuses(ctx context.Context, statuses []RunnerStatus) (int64, error)
 }
 
 type JobRepository interface {
@@ -199,6 +200,7 @@ type AgentRepository interface {
 	ExpirePendingTasks(ctx context.Context, before time.Time) ([]AgentTask, error)
 	CountAvailableSlotsForPool(ctx context.Context, pool RunnerPool) (freeSlots int, onlineAgents int, err error)
 	FailTasksForOfflineAgents(ctx context.Context) ([]AgentTask, error)
+	FailStaleTasksForAgent(ctx context.Context, agentID uuid.UUID, activeTaskIDs []uuid.UUID, claimedBefore time.Time, reason string) ([]AgentTask, error)
 	SetPendingCommand(ctx context.Context, agentID uuid.UUID, cmd json.RawMessage) error
 	ClearPendingCommand(ctx context.Context, agentID uuid.UUID) error
 }

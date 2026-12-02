@@ -134,6 +134,11 @@ func (a *Agent) Run(ctx context.Context) error {
 		zap.Bool("auto_update", a.cfg.AutoUpdate),
 	)
 
+	// Warm cache telemetry asynchronously on startup so full hosts report promptly.
+	if de, ok := a.executor.(*DockerExecutor); ok {
+		de.TriggerCacheRefresh()
+	}
+
 	// Initial heartbeat so control plane sees the agent immediately.
 	a.sendHeartbeat(ctx)
 
@@ -315,6 +320,16 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 	}
 }
 
+func (a *Agent) activeTaskIDs() []uuid.UUID {
+	a.cancelMu.Lock()
+	defer a.cancelMu.Unlock()
+	ids := make([]uuid.UUID, 0, len(a.cancels))
+	for id := range a.cancels {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 func (a *Agent) sendHeartbeat(ctx context.Context) {
 	hbCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -374,6 +389,7 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 		MemoryMB:       memTotalMB,
 		MaxConcurrency: a.cfg.Concurrency,
 		ActiveJobs:     int(a.activeCount.Load()),
+		ActiveTaskIDs:  a.activeTaskIDs(),
 		Labels:         a.cfg.Labels,
 		Metrics:        snapPtr,
 	})

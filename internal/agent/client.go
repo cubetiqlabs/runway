@@ -25,6 +25,7 @@ type HeartbeatRequest struct {
 	MemoryMB       int                          `json:"memory_mb"`
 	MaxConcurrency int                          `json:"max_concurrency"`
 	ActiveJobs     int                          `json:"active_jobs"`
+	ActiveTaskIDs  []uuid.UUID                  `json:"active_task_ids"`
 	Labels         []string                     `json:"labels,omitempty"`
 	Metrics        *domain.AgentMetricsSnapshot `json:"metrics,omitempty"`
 }

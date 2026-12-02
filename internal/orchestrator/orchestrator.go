@@ -600,6 +600,25 @@ func (o *Orchestrator) requeueLostRunnerJob(ctx context.Context, rn *domain.Runn
 	_, _ = o.jobRepo.RequeueIfProvisioning(ctx, job.ID, reason)
 }
 
+func (o *Orchestrator) isRunnerJobFinished(ctx context.Context, rn *domain.Runner, minAgeAfterComplete time.Duration) bool {
+	if o.jobRepo == nil || rn == nil || rn.CurrentJobID == nil {
+		return false
+	}
+	job, err := o.jobRepo.GetByGitHubJobID(ctx, *rn.CurrentJobID)
+	if err != nil || job == nil {
+		return false
+	}
+	switch job.Status {
+	case domain.JobCompleted, domain.JobCancelled, domain.JobRejected:
+		if minAgeAfterComplete <= 0 || job.CompletedAt == nil {
+			return true
+		}
+		return time.Since(*job.CompletedAt) >= minAgeAfterComplete
+	default:
+		return false
+	}
+}
+
 func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 	if c := o.getCache(); c != nil && c.ClusterEnabled() {
 		lockTTL := o.cfg.ReconcileInterval
@@ -657,6 +676,14 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 			for i := range stale {
 				rn := stale[i]
 				seen[rn.ID] = struct{}{}
+				if o.isRunnerJobFinished(ctx, &rn, 30*time.Second) {
+					if rn.Provider == "agent" && o.agentRepo != nil {
+						_ = o.agentRepo.CancelTasksByRunner(ctx, rn.ID)
+					}
+					_ = o.TerminateRunner(ctx, &rn)
+					o.log.Info("terminated stale runner for finished job", zap.String("runner", rn.Name))
+					continue
+				}
 				prov := o.selectProvisioner(rn.Provider)
 				healthy, healthErr := prov.Healthy(ctx, rn.ProviderRef)
 				if healthy {
@@ -675,7 +702,7 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 			}
 		}
 
-		// Promptly detect exited ephemeral Docker containers so concurrency slots recover before StaleHeartbeatTTL.
+		// Promptly detect exited ephemeral Docker containers or finished jobs so concurrency slots recover quickly.
 		dockerActive, err := o.runnerRepo.ListActiveByProvider(ctx, "docker")
 		if err != nil {
 			o.log.Warn("reconcile query active docker runners failed", zap.Error(err))
@@ -686,8 +713,9 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 				if _, already := seen[rn.ID]; already {
 					continue
 				}
+				jobFinished := o.isRunnerJobFinished(ctx, &rn, time.Minute)
 				healthy, healthErr := dockerProv.Healthy(ctx, rn.ProviderRef)
-				if healthErr != nil || healthy {
+				if !jobFinished && (healthErr != nil || healthy) {
 					continue
 				}
 				capCtx, capCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -695,9 +723,46 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 				capCancel()
 				_ = dockerProv.Terminate(ctx, rn.ProviderRef)
 				_ = o.runnerRepo.UpdateStatus(ctx, rn.ID, domain.RunnerTerminated, nil, "", nil)
-				o.requeueLostRunnerJob(ctx, &rn, fmt.Sprintf("Runner %s exited before starting job; requeued", rn.Name))
+				if !jobFinished {
+					o.requeueLostRunnerJob(ctx, &rn, fmt.Sprintf("Runner %s exited before starting job; requeued", rn.Name))
+				}
 				o.notifySlotFreed()
-				o.log.Info("reconciled exited docker runner", zap.String("runner", rn.Name))
+				o.log.Info("reconciled docker runner", zap.String("runner", rn.Name), zap.Bool("job_finished", jobFinished))
+			}
+		}
+
+		// Promptly reconcile active agent runners whose underlying task ended or whose GitHub job already completed.
+		if agentActive, aErr := o.runnerRepo.ListActiveByProvider(ctx, "agent"); aErr == nil {
+			agentProv := o.selectProvisioner("agent")
+			for i := range agentActive {
+				rn := agentActive[i]
+				if _, already := seen[rn.ID]; already {
+					continue
+				}
+				jobFinished := o.isRunnerJobFinished(ctx, &rn, 15*time.Second)
+				healthy, _ := agentProv.Healthy(ctx, rn.ProviderRef)
+				if !jobFinished && healthy {
+					continue
+				}
+				nextStatus := domain.RunnerOffline
+				if jobFinished {
+					nextStatus = domain.RunnerTerminated
+				} else if taskID, ok := parseAgentTaskRef(rn.ProviderRef); ok && o.agentRepo != nil {
+					if task, tErr := o.agentRepo.GetTaskByID(ctx, taskID); tErr == nil && task != nil &&
+						(task.Status == domain.AgentTaskCompleted || task.Status == domain.AgentTaskCancelled) {
+						nextStatus = domain.RunnerTerminated
+					}
+				}
+				if jobFinished && o.agentRepo != nil {
+					_ = o.agentRepo.CancelTasksByRunner(ctx, rn.ID)
+				}
+				_ = o.runnerRepo.UpdateStatus(ctx, rn.ID, nextStatus, nil, "", nil)
+				if nextStatus == domain.RunnerOffline {
+					o.requeueLostRunnerJob(ctx, &rn, fmt.Sprintf("Agent runner %s ended before completing job; requeued", rn.Name))
+					o.cleanupGitHubRunner(ctx, &rn)
+				}
+				o.notifySlotFreed()
+				o.log.Info("reconciled agent runner", zap.String("runner", rn.Name), zap.String("status", string(nextStatus)))
 			}
 		}
 	}

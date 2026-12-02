@@ -102,12 +102,23 @@ func (s *stubRunnerRepo) ListByStatus(_ context.Context, status domain.RunnerSta
 	}
 	return out, nil
 }
-func (s *stubRunnerRepo) ListActiveByProvider(context.Context, string) ([]domain.Runner, error) {
-	return nil, nil
+func (s *stubRunnerRepo) ListActiveByProvider(_ context.Context, provider string) ([]domain.Runner, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []domain.Runner
+	for _, rn := range s.runners {
+		if rn.Provider == provider && (rn.Status == domain.RunnerOnline || rn.Status == domain.RunnerBusy || rn.Status == domain.RunnerDraining) {
+			out = append(out, *rn)
+		}
+	}
+	return out, nil
 }
 func (s *stubRunnerRepo) CountActiveInPool(context.Context, uuid.UUID) (int, error) { return 0, nil }
 func (s *stubRunnerRepo) FindStaleRunners(context.Context, time.Time, time.Time) ([]domain.Runner, error) {
 	return nil, nil
+}
+func (s *stubRunnerRepo) DeleteByStatuses(context.Context, []domain.RunnerStatus) (int64, error) {
+	return 0, nil
 }
 
 type stubJobRepo struct {
@@ -309,6 +320,9 @@ func (s *stubAgentRepo) FailTasksForOfflineAgents(context.Context) ([]domain.Age
 	s.failedTasks = nil
 	return out, nil
 }
+func (s *stubAgentRepo) FailStaleTasksForAgent(context.Context, uuid.UUID, []uuid.UUID, time.Time, string) ([]domain.AgentTask, error) {
+	return nil, nil
+}
 func (s *stubAgentRepo) SetPendingCommand(context.Context, uuid.UUID, json.RawMessage) error {
 	return nil
 }
@@ -462,5 +476,70 @@ func TestReconcileCompletesDrainingRunnersAndAgents(t *testing.T) {
 	}
 	if gotBusyAgent.Status != domain.AgentDraining {
 		t.Fatalf("expected busy draining agent to remain draining, got %s", gotBusyAgent.Status)
+	}
+}
+
+func TestReconcileTerminatesStaleOnlineAgentRunners(t *testing.T) {
+	runnerRepo := newStubRunnerRepo()
+	jobRepo := newStubJobRepo()
+	agentRepo := newStubAgentRepo()
+
+	doneJobGHID := int64(9001)
+	doneJobID := uuid.New()
+	completedAt := time.Now().UTC().Add(-2 * time.Minute)
+	jobRepo.jobs[doneJobID] = &domain.WorkflowJob{
+		ID:          doneJobID,
+		GitHubJobID: doneJobGHID,
+		Status:      domain.JobCompleted,
+		CompletedAt: &completedAt,
+	}
+
+	agID := uuid.New()
+	taskID := uuid.New()
+	agentRepo.agents[agID] = &domain.Agent{ID: agID, Name: "ag-live", Status: domain.AgentOnline}
+	agentRepo.tasks[taskID] = &domain.AgentTask{ID: taskID, AgentID: &agID, Status: domain.AgentTaskRunning}
+
+	doneRunner := &domain.Runner{
+		ID:           uuid.New(),
+		Name:         "agent-runner-done",
+		Provider:     "agent",
+		ProviderRef:  "agent-task:" + taskID.String(),
+		Status:       domain.RunnerOnline,
+		CurrentJobID: &doneJobGHID,
+		Ephemeral:    true,
+	}
+	runnerRepo.runners[doneRunner.ID] = doneRunner
+
+	failedTaskID := uuid.New()
+	agentRepo.tasks[failedTaskID] = &domain.AgentTask{ID: failedTaskID, AgentID: &agID, Status: domain.AgentTaskFailed}
+	deadRunner := &domain.Runner{
+		ID:          uuid.New(),
+		Name:        "agent-runner-failed",
+		Provider:    "agent",
+		ProviderRef: "agent:" + agID.String() + ":" + failedTaskID.String(),
+		Status:      domain.RunnerOnline,
+		Ephemeral:   true,
+	}
+	runnerRepo.runners[deadRunner.ID] = deadRunner
+
+	orch := NewOrchestrator(config.OrchestratorConfig{
+		Provider:          "agent",
+		WorkerCount:       1,
+		QueueSize:         8,
+		ReconcileInterval: time.Minute,
+		ProvisionTimeout:  time.Minute,
+		StaleHeartbeatTTL: time.Minute,
+	}, zap.NewNop(), runnerRepo, jobRepo, nil, agentRepo, nil)
+
+	ctx := context.Background()
+	orch.reconcileOnce(ctx)
+
+	gotDone, _ := runnerRepo.GetByID(ctx, doneRunner.ID)
+	if gotDone.Status != domain.RunnerTerminated {
+		t.Fatalf("expected active agent runner for completed job to become terminated, got %s", gotDone.Status)
+	}
+	gotDead, _ := runnerRepo.GetByID(ctx, deadRunner.ID)
+	if gotDead.Status != domain.RunnerOffline {
+		t.Fatalf("expected active agent runner with failed task to become offline, got %s", gotDead.Status)
 	}
 }

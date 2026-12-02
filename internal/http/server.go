@@ -165,6 +165,7 @@ func NewServer(deps ServerDeps) (*fiber.App, error) {
 	protected.Delete("/pools/:id", adminOnly, fleetHandler.DeletePool)
 
 	protected.Get("/runners", fleetHandler.ListRunners)
+	protected.Post("/runners/clear", adminOnly, fleetHandler.ClearRunners)
 	protected.Get("/runners/:id/logs", fleetHandler.GetRunnerLogs)
 	protected.Post("/runners/:id/drain", canOperate, fleetHandler.DrainRunner)
 	protected.Post("/runners/:id/terminate", canOperate, fleetHandler.TerminateRunner)

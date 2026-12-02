@@ -481,16 +481,25 @@ type EventSummary struct {
 }
 
 type EventPruneOptions struct {
+	All      bool      `json:"all,omitempty"`
 	Before   time.Time `json:"before"`
 	Category string    `json:"category,omitempty"`
 	Severity string    `json:"severity,omitempty"`
 }
 
 type EventPruneResult struct {
+	All      bool      `json:"all,omitempty"`
 	Deleted  int64     `json:"deleted"`
 	Before   time.Time `json:"before"`
 	Category string    `json:"category,omitempty"`
 	Severity string    `json:"severity,omitempty"`
+}
+
+type RunnerFleetClearResult struct {
+	Scope             string `json:"scope"`
+	RunnersDeleted    int64  `json:"runners_deleted"`
+	RunnersTerminated int64  `json:"runners_terminated"`
+	LogsDeleted       int64  `json:"logs_deleted"`
 }
 
 type RunnerLogEntry struct {

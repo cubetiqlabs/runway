@@ -782,6 +782,60 @@ func (r *AgentRepo) FailTasksForOfflineAgents(ctx context.Context) ([]domain.Age
 	return failed, nil
 }
 
+func (r *AgentRepo) FailStaleTasksForAgent(ctx context.Context, agentID uuid.UUID, activeTaskIDs []uuid.UUID, claimedBefore time.Time, reason string) ([]domain.AgentTask, error) {
+	var failed []domain.AgentTask
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		q := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+			Where("agent_id = ? AND status IN ? AND COALESCE(claimed_at, updated_at) < ?",
+				agentID,
+				[]string{string(domain.AgentTaskClaimed), string(domain.AgentTaskRunning)},
+				claimedBefore)
+		if len(activeTaskIDs) > 0 {
+			q = q.Where("id NOT IN ?", activeTaskIDs)
+		}
+		var models []AgentTaskModel
+		if err := q.Find(&models).Error; err != nil {
+			return err
+		}
+		if len(models) == 0 {
+			return nil
+		}
+		now := time.Now().UTC()
+		ids := make([]uuid.UUID, 0, len(models))
+		for _, m := range models {
+			ids = append(ids, m.ID)
+			failed = append(failed, m.toDomain())
+		}
+		if strings.TrimSpace(reason) == "" {
+			reason = "Task no longer active on runway-agent"
+		}
+		if err := tx.Model(&AgentTaskModel{}).
+			Where("id IN ?", ids).
+			Updates(map[string]any{
+				"status":                       string(domain.AgentTaskFailed),
+				"error_message":                reason,
+				"encoded_jit_config_encrypted": nil,
+				"completed_at":                 now,
+				"updated_at":                   now,
+			}).Error; err != nil {
+			return err
+		}
+		var activeCount int64
+		if countErr := tx.Model(&AgentTaskModel{}).
+			Where("agent_id = ? AND status IN ?", agentID, []string{string(domain.AgentTaskClaimed), string(domain.AgentTaskRunning)}).
+			Count(&activeCount).Error; countErr == nil {
+			_ = tx.Model(&AgentModel{}).
+				Where("id = ?", agentID).
+				Updates(map[string]any{"active_jobs": int(activeCount), "updated_at": now}).Error
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, mapGormError(err)
+	}
+	return failed, nil
+}
+
 func (r *AgentRepo) SetPendingCommand(ctx context.Context, agentID uuid.UUID, cmd json.RawMessage) error {
 	now := time.Now().UTC()
 	res := r.db.WithContext(ctx).Model(&AgentModel{}).

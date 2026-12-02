@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cubetiqlabs/runway/internal/cache"
 	"github.com/cubetiqlabs/runway/internal/config"
@@ -482,6 +483,91 @@ func (s *RunnerService) TerminateRunner(ctx context.Context, id uuid.UUID, actor
 	s.appendAudit(ctx, actor, "runner.terminated", "runner", rn.ID.String(), map[string]any{"name": rn.Name}, ip)
 	s.notifySlotFreed()
 	return nil
+}
+
+// ClearRunners removes terminated/offline (or all) runner records and optionally clears persisted runner logs.
+func (s *RunnerService) ClearRunners(ctx context.Context, scope string, clearLogs bool, actor *domain.User, ip string) (*domain.RunnerFleetClearResult, error) {
+	normScope := strings.ToLower(strings.TrimSpace(scope))
+	if normScope == "" {
+		normScope = "inactive"
+	}
+	if normScope != "inactive" && normScope != "all" {
+		return nil, fmt.Errorf("%w: invalid clear scope %q (must be 'inactive' or 'all')", domain.ErrValidation, scope)
+	}
+
+	res := &domain.RunnerFleetClearResult{Scope: normScope}
+	statuses := []domain.RunnerStatus{domain.RunnerTerminated, domain.RunnerOffline}
+
+	if normScope == "all" {
+		activeStatuses := []domain.RunnerStatus{
+			domain.RunnerProvisioning,
+			domain.RunnerOnline,
+			domain.RunnerBusy,
+			domain.RunnerDraining,
+		}
+		for _, st := range activeStatuses {
+			list, listErr := s.runnerRepo.ListByStatus(ctx, st)
+			if listErr != nil {
+				continue
+			}
+			for i := range list {
+				rn := list[i]
+				if rn.CurrentJobID != nil {
+					s.hookMu.RLock()
+					jr := s.jobRepo
+					s.hookMu.RUnlock()
+					if jr != nil {
+						if job, jobErr := jr.GetByGitHubJobID(ctx, *rn.CurrentJobID); jobErr == nil && job != nil && job.Status == domain.JobProvisioning {
+							_, _ = jr.RequeueIfProvisioning(ctx, job.ID, fmt.Sprintf("Runner %s cleared by fleet reset; requeued", rn.Name))
+						}
+					}
+				}
+				if s.orch != nil && s.orch.TerminateRunner(ctx, &rn) == nil {
+					res.RunnersTerminated++
+				}
+			}
+		}
+		statuses = append(statuses, activeStatuses...)
+	}
+
+	deleted, err := s.runnerRepo.DeleteByStatuses(ctx, statuses)
+	if err != nil {
+		return nil, err
+	}
+	res.RunnersDeleted = deleted
+
+	if clearLogs {
+		s.hookMu.RLock()
+		es := s.eventStore
+		s.hookMu.RUnlock()
+		if es != nil {
+			logsDeleted, pruneErr := es.Prune(ctx, domain.EventPruneOptions{
+				All:      true,
+				Before:   time.Now().UTC(),
+				Category: domain.EventCategoryRunnerLog,
+			})
+			if pruneErr != nil {
+				return nil, pruneErr
+			}
+			res.LogsDeleted = logsDeleted
+		}
+	}
+
+	if c := s.getCache(); c != nil {
+		_ = c.Delete(ctx, "dashboard:overview")
+		_ = c.DeletePrefix(ctx, "dashboard:event_summary:")
+	}
+	s.appendAudit(ctx, actor, "runners.cleared", "runner_fleet", normScope, map[string]any{
+		"scope":              normScope,
+		"clear_logs":         clearLogs,
+		"runners_terminated": res.RunnersTerminated,
+		"runners_deleted":    res.RunnersDeleted,
+		"logs_deleted":       res.LogsDeleted,
+	}, ip)
+	if normScope == "all" {
+		s.notifySlotFreed()
+	}
+	return res, nil
 }
 
 func (s *RunnerService) ListInstallations(ctx context.Context, filter domain.InstallationFilter) ([]domain.Installation, int, error) {

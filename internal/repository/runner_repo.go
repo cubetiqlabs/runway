@@ -226,3 +226,18 @@ func (r *RunnerRepo) FindStaleRunners(ctx context.Context, provisioningBefore, h
 	}
 	return items, nil
 }
+
+func (r *RunnerRepo) DeleteByStatuses(ctx context.Context, statuses []domain.RunnerStatus) (int64, error) {
+	if len(statuses) == 0 {
+		return 0, nil
+	}
+	rawStatuses := make([]string, 0, len(statuses))
+	for _, st := range statuses {
+		rawStatuses = append(rawStatuses, string(st))
+	}
+	res := r.db.WithContext(ctx).Where("status IN ?", rawStatuses).Delete(&RunnerModel{})
+	if res.Error != nil {
+		return 0, mapGormError(res.Error)
+	}
+	return res.RowsAffected, nil
+}
