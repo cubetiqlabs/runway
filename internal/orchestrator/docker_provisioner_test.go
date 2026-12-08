@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -344,6 +345,8 @@ func TestDockerProvisionerIsolatedDinDRuncPod(t *testing.T) {
 				"MemTotal": int64(8) * 1024 * 1024 * 1024,
 				"Runtimes": map[string]any{"runc": map[string]any{}},
 			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/volumes/"):
+			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodPost && r.URL.Path == "/volumes/create":
 			var req map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -360,6 +363,8 @@ func TestDockerProvisionerIsolatedDinDRuncPod(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"Id": id})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
 			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/wait"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"StatusCode": 0})
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"State": map[string]any{"Running": true}})
 		case r.Method == http.MethodDelete:
@@ -472,6 +477,8 @@ func TestDockerProvisionerIsolatedDinDGVisorSandbox(t *testing.T) {
 				"MemTotal": int64(8) * 1024 * 1024 * 1024,
 				"Runtimes": map[string]any{"runc": map[string]any{}, "runsc": map[string]any{}},
 			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/volumes/"):
+			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodPost && r.URL.Path == "/volumes/create":
 			var req map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -1223,5 +1230,223 @@ func TestDockerProvisionerMountpointFallbackAndFullReclaim(t *testing.T) {
 	}
 	if !rmContainerVParam {
 		t.Fatal("expected removeContainer to pass v=1 so anonymous DinD volumes are deleted")
+	}
+}
+
+func TestDockerProvisionerWorkVolumePermissions(t *testing.T) {
+	// 1. Direct local mountpoint helper creates expected dirs non-recursively with 0777 mode.
+	workDir := filepath.Join(t.TempDir(), "work-mount")
+	nestedDir := filepath.Join(workDir, "cubis-gh", "nested")
+	if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+	nestedFile := filepath.Join(nestedDir, "keep.txt")
+	if err := os.WriteFile(nestedFile, []byte("ok"), 0o600); err != nil {
+		t.Fatalf("write nested file: %v", err)
+	}
+	if err := prepareLocalWorkMountpoint(workDir, "cubis-gh"); err != nil {
+		t.Fatalf("prepareLocalWorkMountpoint failed: %v", err)
+	}
+	for _, sub := range []string{"", "_temp", "_tool", "_actions", "cubis-gh"} {
+		target := filepath.Join(workDir, sub)
+		info, err := os.Stat(target)
+		if err != nil {
+			t.Fatalf("expected %s to exist: %v", target, err)
+		}
+		if info.Mode().Perm() != 0o777 {
+			t.Fatalf("expected %s mode 0777, got %o", target, info.Mode().Perm())
+		}
+	}
+	nestedInfo, err := os.Stat(nestedFile)
+	if err != nil {
+		t.Fatalf("stat nestedFile: %v", err)
+	}
+	if nestedInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected prepareLocalWorkMountpoint not to recurse into repo files, got mode %o", nestedInfo.Mode().Perm())
+	}
+
+	// 2. Local mountpoint fast path skips spawning an init container when Docker reports Mountpoint.
+	fastDir := filepath.Join(t.TempDir(), "fast-mount")
+	if err := os.MkdirAll(fastDir, 0o700); err != nil {
+		t.Fatalf("mkdir fastDir: %v", err)
+	}
+	fastServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/volumes/runway-work-fast":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Name":       "runway-work-fast",
+				"Mountpoint": fastDir,
+			})
+		default:
+			t.Fatalf("unexpected docker request on fast mountpoint path: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer fastServer.Close()
+
+	fastProv := NewDockerProvisioner(fastServer.URL)
+	fastProv.ensureWorkVolumePermissions(context.Background(), defaultRunnerImage, "runway-work-fast", "cubis-gh")
+	if info, statErr := os.Stat(filepath.Join(fastDir, "_temp")); statErr != nil || info.Mode().Perm() != 0o777 {
+		t.Fatalf("expected fastDir/_temp with mode 0777, err=%v info=%v", statErr, info)
+	}
+
+	// 3. Fallback init container completes wait BEFORE DinD sidecar and runner containers start,
+	// and non-DinD ultra + repo cache mounts runway-work-* before runway-repo-* without _temp tmpfs.
+	var events []string
+	creates := make(map[string]map[string]any)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"NCPU":     8,
+				"MemTotal": int64(16) * 1024 * 1024 * 1024,
+				"Runtimes": map[string]any{"runc": map[string]any{}},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/volumes/"):
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/volumes/create":
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"Name": req["Name"]})
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
+			name := r.URL.Query().Get("name")
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			creates[name] = req
+			events = append(events, "create:"+name)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"Id": "id-" + name})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/containers/"), "/start")
+			events = append(events, "start:"+id)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/wait"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/containers/"), "/wait")
+			events = append(events, "wait:"+id)
+			_ = json.NewEncoder(w).Encode(map[string]any{"StatusCode": 0})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"State": map[string]any{"Running": true}})
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Fatalf("unexpected Docker API request: %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer ts.Close()
+
+	dindProv := NewDockerProvisionerWithOptions(ts.URL, DockerOptions{
+		IsolatedDinD:   true,
+		SandboxRuntime: "runc",
+		CacheEnabled:   true,
+	})
+	_, err = dindProv.Provision(context.Background(), ProvisionRequest{
+		RunnerID:         uuid.New(),
+		RunnerName:       "runner-sync-dind",
+		EncodedJITConfig: "jit-secret",
+		RepoFullName:     "cubetiqlabs/cubis-gh",
+		Pool: domain.RunnerPool{
+			Slug:             "fast-4",
+			VCPU:             4,
+			MemoryMB:         4096,
+			BuildProfile:     "ultra",
+			CacheEnabled:     true,
+			CacheScope:       "repo",
+			RepoCacheEnabled: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("IsolatedDinD Provision failed: %v", err)
+	}
+
+	idxInitWait, idxSidecarCreate, idxRunnerCreate := -1, -1, -1
+	var workInitPayload map[string]any
+	for i, ev := range events {
+		if strings.HasPrefix(ev, "wait:id-runway-work-init-") {
+			idxInitWait = i
+		}
+		if strings.HasPrefix(ev, "create:runway-dind-") && idxSidecarCreate == -1 {
+			idxSidecarCreate = i
+		}
+		if ev == "create:runner-sync-dind" {
+			idxRunnerCreate = i
+		}
+	}
+	for name, payload := range creates {
+		if strings.HasPrefix(name, "runway-work-init-") {
+			workInitPayload = payload
+			break
+		}
+	}
+	if workInitPayload == nil {
+		t.Fatal("expected synchronous runway-work-init container payload")
+	}
+	if user, _ := workInitPayload["User"].(string); user != "0:0" {
+		t.Fatalf("expected runway-work-init User=0:0, got %v", workInitPayload["User"])
+	}
+	if cmdList, ok := workInitPayload["Cmd"].([]any); !ok || len(cmdList) == 0 || !strings.Contains(cmdList[0].(string), "/work/_temp") || !strings.Contains(cmdList[0].(string), "/work/cubis-gh") {
+		t.Fatalf("expected runway-work-init Cmd to prepare _temp and repo parent dir, got %v", workInitPayload["Cmd"])
+	}
+	if idxInitWait == -1 || idxSidecarCreate == -1 || idxRunnerCreate == -1 {
+		t.Fatalf("missing expected lifecycle events, got %v", events)
+	}
+	if !(idxInitWait < idxSidecarCreate && idxSidecarCreate < idxRunnerCreate) {
+		t.Fatalf("expected work-init wait (%d) < sidecar create (%d) < runner create (%d); events=%v", idxInitWait, idxSidecarCreate, idxRunnerCreate, events)
+	}
+
+	// Non-DinD ultra pool with RepoCacheEnabled must also prepare work volume before repo bind and omit _temp tmpfs.
+	events = nil
+	creates = make(map[string]map[string]any)
+	nonDinDProv := NewDockerProvisionerWithOptions(ts.URL, DockerOptions{
+		IsolatedDinD:   false,
+		SandboxRuntime: "runc",
+		CacheEnabled:   true,
+	})
+	nonDinDRes, err := nonDinDProv.Provision(context.Background(), ProvisionRequest{
+		RunnerID:         uuid.New(),
+		RunnerName:       "runner-nondind-ultra",
+		EncodedJITConfig: "jit-secret",
+		RepoFullName:     "cubetiqlabs/cubis-gh",
+		Pool: domain.RunnerPool{
+			Slug:             "ultra-4",
+			VCPU:             4,
+			MemoryMB:         4096,
+			BuildProfile:     "ultra",
+			CacheEnabled:     true,
+			CacheScope:       "repo",
+			RepoCacheEnabled: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Non-DinD Provision failed: %v", err)
+	}
+	if !strings.Contains(nonDinDRes.ProviderRef, "v=runway-work-") {
+		t.Fatalf("expected non-DinD repo cache pod to own runway-work-* volume in ProviderRef, got %q", nonDinDRes.ProviderRef)
+	}
+	nonDinDReq := creates["runner-nondind-ultra"]
+	if nonDinDReq == nil {
+		t.Fatal("expected non-DinD runner payload")
+	}
+	nonDinDHC := nonDinDReq["HostConfig"].(map[string]any)
+	tmpfsMap, _ := nonDinDHC["Tmpfs"].(map[string]any)
+	if _, hasWorkTempTmpfs := tmpfsMap["/home/runner/_work/_temp"]; hasWorkTempTmpfs {
+		t.Fatalf("expected /home/runner/_work/_temp to not be mounted as root sticky tmpfs, got %v", tmpfsMap)
+	}
+	if _, hasTmpTmpfs := tmpfsMap["/tmp"]; !hasTmpTmpfs {
+		t.Fatalf("expected /tmp tmpfs on ultra pool, got %v", tmpfsMap)
+	}
+	var workIdx, repoIdx = -1, -1
+	for i, rawBind := range nonDinDHC["Binds"].([]any) {
+		b := rawBind.(string)
+		if strings.HasSuffix(b, ":/home/runner/_work") {
+			workIdx = i
+		}
+		if strings.HasSuffix(b, ":/home/runner/_work/cubis-gh/cubis-gh") {
+			repoIdx = i
+		}
+	}
+	if workIdx == -1 || repoIdx == -1 || workIdx >= repoIdx {
+		t.Fatalf("expected /home/runner/_work bind (%d) before /home/runner/_work/cubis-gh/cubis-gh bind (%d), got %v", workIdx, repoIdx, nonDinDHC["Binds"])
 	}
 }
