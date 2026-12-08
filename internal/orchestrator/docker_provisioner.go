@@ -65,7 +65,7 @@ if [ -n "$TC_ACTIVE" ] && [ -d "$TC_ACTIVE" ]; then
   done;
 fi;
 if [ -n "${DOCKER_HOST:-}" ] && command -v docker >/dev/null 2>&1; then i=0; while [ "$i" -lt 240 ]; do if docker info >/dev/null 2>&1; then break; fi; i=$((i+1)); sleep 0.1 2>/dev/null || sleep 1; done; fi;
-mkdir -p /home/runner/_work/_temp /home/runner/_work/_tool 2>/dev/null || true;
+if ! mkdir -p /home/runner/_work/_temp /home/runner/_work/_tool 2>/dev/null; then ls -ld /home/runner /home/runner/_work /home/runner/_work/_temp 2>&1 || true; fi;
 if [ -n "${RUNWAY_REPO_CACHE_DIR:-}" ] && command -v git >/dev/null 2>&1; then mkdir -p "$RUNWAY_REPO_CACHE_DIR" 2>/dev/null || true; git config --global --add safe.directory "$RUNWAY_REPO_CACHE_DIR" 2>/dev/null || true; git config --global fetch.parallel 0 2>/dev/null || true; git config --global fetch.writeCommitGraph true 2>/dev/null || true; git config --global protocol.version 2 2>/dev/null || true; if [ -d "$RUNWAY_REPO_CACHE_DIR/.git" ]; then find "$RUNWAY_REPO_CACHE_DIR/.git" -maxdepth 2 -name '*.lock' -delete 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all http.https://github.com/.extraheader 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all credential.helper 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all core.hooksPath 2>/dev/null || true; if [ -d "$RUNWAY_REPO_CACHE_DIR/.git/hooks" ]; then find "$RUNWAY_REPO_CACHE_DIR/.git/hooks" -type f ! -name '*.sample' -delete 2>/dev/null || true; fi; if ! git -C "$RUNWAY_REPO_CACHE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then rm -rf "$RUNWAY_REPO_CACHE_DIR"/* "$RUNWAY_REPO_CACHE_DIR"/.[!.]* "$RUNWAY_REPO_CACHE_DIR"/..?* 2>/dev/null || true; fi; fi; fi;
 if [ -d /home/runner ]; then touch /home/runner/.env 2>/dev/null || true; for k in DOCKER_HOST RUNWAY_CACHE_DIR RUNWAY_REPO_CACHE_DIR RUNNER_TOOL_CACHE AGENT_TOOLSDIRECTORY GOMODCACHE GOCACHE NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR PIP_CACHE_DIR CARGO_HOME CCACHE_DIR SCCACHE_DIR DOCKER_BUILDKIT COMPOSE_DOCKER_CLI_BUILD BUILDX_NO_DEFAULT_ATTESTATIONS MAKEFLAGS GOMAXPROCS CARGO_BUILD_JOBS; do eval "val=\${$k:-}"; if [ -n "$val" ]; then if [ -f /home/runner/.env ] && grep -q "^${k}=" /home/runner/.env 2>/dev/null; then grep -v "^${k}=" /home/runner/.env > /home/runner/.env.tmp 2>/dev/null && mv /home/runner/.env.tmp /home/runner/.env 2>/dev/null || true; fi; printf '%s=%s\n' "$k" "$val" >> /home/runner/.env 2>/dev/null || true; fi; done; fi;
 if [ "${RUNWAY_DIND_PORT_PROXY:-}" = "1" ] && [ -x /usr/local/bin/runway-portfwd ]; then /usr/local/bin/runway-portfwd >/tmp/runway-portfwd.log 2>&1 & fi;
@@ -379,18 +379,10 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 			if tmpSize > 4*1024*1024*1024 {
 				tmpSize = 4 * 1024 * 1024 * 1024
 			}
-			workTmpSize := memBytes / 6
-			if workTmpSize > 2*1024*1024*1024 {
-				workTmpSize = 2 * 1024 * 1024 * 1024
-			}
 			if tmpSize >= 128*1024*1024 {
-				tmpfs := map[string]string{
+				hostConfig["Tmpfs"] = map[string]string{
 					"/tmp": fmt.Sprintf("rw,exec,nosuid,nodev,mode=1777,size=%d", tmpSize),
 				}
-				if !d.opts.IsolatedDinD {
-					tmpfs["/home/runner/_work/_temp"] = fmt.Sprintf("rw,exec,nosuid,nodev,mode=1777,size=%d", workTmpSize)
-				}
-				hostConfig["Tmpfs"] = tmpfs
 			}
 		} else {
 			hostConfig["CpuShares"] = 1536
@@ -465,6 +457,14 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 		)
 	}
 
+	shortID := strings.ReplaceAll(req.RunnerID.String(), "-", "")
+	if len(shortID) > 12 {
+		shortID = shortID[:12]
+	}
+	if shortID == "" {
+		shortID = "job"
+	}
+
 	var repoName string
 	var repoCacheVolume string
 	var repoWorkPath string
@@ -485,7 +485,6 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 					d.cache.TrackVolumeHitMiss(repoCacheVolume, existed)
 					d.ensureRepoVolumePermissions(ctx, image, repoCacheVolume)
 					repoWorkPath = "/home/runner/_work/" + repoName + "/" + repoName
-					binds = append(binds, repoCacheVolume+":"+repoWorkPath)
 					env = append(env, "RUNWAY_REPO_CACHE_DIR="+repoWorkPath)
 				} else {
 					d.cache.ReleaseRepoCacheSlot(repoVolCandidate)
@@ -494,20 +493,24 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 		}
 	}
 
-	if d.opts.IsolatedDinD && strings.TrimSpace(d.opts.RunnerDockerHost) == "" {
-		shortID := strings.ReplaceAll(req.RunnerID.String(), "-", "")
-		if len(shortID) > 12 {
-			shortID = shortID[:12]
-		}
-		if shortID == "" {
-			shortID = "job"
-		}
-
+	needIsolatedDinD := d.opts.IsolatedDinD && strings.TrimSpace(d.opts.RunnerDockerHost) == ""
+	var initRepoName string
+	if repoCacheVolume != "" {
+		initRepoName = repoName
+	}
+	if needIsolatedDinD || repoCacheVolume != "" {
 		volName := "runway-work-" + shortID
 		if createdVol, volErr := d.createVolume(ctx, volName, managedLabels); volErr == nil && createdVol != "" {
 			pod.volumeName = createdVol
+			d.ensureWorkVolumePermissions(ctx, image, createdVol, initRepoName)
 			binds = append(binds, createdVol+":/home/runner/_work")
 		}
+	}
+	if repoCacheVolume != "" && repoWorkPath != "" {
+		binds = append(binds, repoCacheVolume+":"+repoWorkPath)
+	}
+
+	if needIsolatedDinD {
 
 		dindImage := strings.TrimSpace(d.opts.DinDImage)
 		if dindImage == "" {
@@ -1300,6 +1303,116 @@ func (d *DockerProvisioner) ensureRepoVolumePermissions(ctx context.Context, ima
 		}
 	}
 	d.cache.MarkVolumeHealed(repoVolume)
+}
+
+// prepareLocalWorkMountpoint ensures required /home/runner/_work subdirectories exist on a local
+// Docker volume mountpoint with mode 0777 (and UID/GID 1001:1001 when running as root) without
+// recursing into repository contents.
+func prepareLocalWorkMountpoint(mountpoint, repoName string) error {
+	info, err := os.Stat(mountpoint)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("work volume mountpoint %q is not a directory", mountpoint)
+	}
+	subDirs := []string{"", "_temp", "_tool", "_actions"}
+	if safe := strings.TrimSpace(repoName); safe != "" && !strings.Contains(safe, "/") && !strings.Contains(safe, "\\") && safe != "." && safe != ".." {
+		subDirs = append(subDirs, safe)
+	}
+	isRoot := os.Geteuid() == 0
+	for _, sub := range subDirs {
+		dirPath := mountpoint
+		if sub != "" {
+			dirPath = filepath.Join(mountpoint, sub)
+			if err := os.MkdirAll(dirPath, 0o777); err != nil {
+				return err
+			}
+		}
+		if isRoot {
+			if err := os.Chown(dirPath, 1001, 1001); err != nil {
+				return err
+			}
+		}
+		if err := os.Chmod(dirPath, 0o777); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *DockerProvisioner) inspectVolumeMountpoint(ctx context.Context, volumeName string) string {
+	if strings.TrimSpace(volumeName) == "" {
+		return ""
+	}
+	inspectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(inspectCtx, http.MethodGet, fmt.Sprintf("%s/volumes/%s", d.baseURL, url.PathEscape(volumeName)), nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return ""
+	}
+	var vol dockerVolumeDetail
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&vol); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(vol.Mountpoint)
+}
+
+// ensureWorkVolumePermissions synchronously prepares the per-job /home/runner/_work volume
+// before either the DinD sidecar or runner container starts. It prefers a direct local host
+// mountpoint update and falls back to a short-lived init container when remote or non-root.
+func (d *DockerProvisioner) ensureWorkVolumePermissions(ctx context.Context, image, workVolume, repoName string) {
+	if strings.TrimSpace(workVolume) == "" {
+		return
+	}
+	if mountpoint := d.inspectVolumeMountpoint(ctx, workVolume); mountpoint != "" {
+		if err := prepareLocalWorkMountpoint(mountpoint, repoName); err == nil {
+			return
+		}
+	}
+
+	initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	dirs := "/work /work/_temp /work/_tool /work/_actions"
+	if safe := strings.TrimSpace(repoName); safe != "" && !strings.Contains(safe, "/") && !strings.Contains(safe, "\\") && safe != "." && safe != ".." {
+		dirs += " /work/" + safe
+	}
+	initName := "runway-work-init-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	payload := map[string]any{
+		"Image":      image,
+		"User":       "0:0",
+		"Entrypoint": []string{"/bin/sh", "-c"},
+		"Cmd": []string{
+			fmt.Sprintf("mkdir -p %s && chown 1001:1001 %s && chmod 0777 %s", dirs, dirs, dirs),
+		},
+		"HostConfig": map[string]any{
+			"AutoRemove":  true,
+			"NetworkMode": "none",
+			"Binds":       []string{workVolume + ":/work"},
+		},
+	}
+	cid, err := d.createAndStartContainerWithCacheOpt(initCtx, initName, image, payload, true)
+	if err != nil {
+		return
+	}
+	waitReq, reqErr := http.NewRequestWithContext(initCtx, http.MethodPost, fmt.Sprintf("%s/containers/%s/wait", d.baseURL, url.PathEscape(cid)), nil)
+	if reqErr == nil {
+		if resp, doErr := d.client.Do(waitReq); doErr == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+		}
+	}
 }
 
 // buildDinDWorkInitScript prepares the shared /home/runner/_work volume non-recursively on the
