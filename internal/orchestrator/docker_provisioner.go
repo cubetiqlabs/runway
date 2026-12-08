@@ -65,6 +65,7 @@ if [ -n "$TC_ACTIVE" ] && [ -d "$TC_ACTIVE" ]; then
   done;
 fi;
 if [ -n "${DOCKER_HOST:-}" ] && command -v docker >/dev/null 2>&1; then i=0; while [ "$i" -lt 240 ]; do if docker info >/dev/null 2>&1; then break; fi; i=$((i+1)); sleep 0.1 2>/dev/null || sleep 1; done; fi;
+mkdir -p /home/runner/_work/_temp /home/runner/_work/_tool 2>/dev/null || true;
 if [ -n "${RUNWAY_REPO_CACHE_DIR:-}" ] && command -v git >/dev/null 2>&1; then mkdir -p "$RUNWAY_REPO_CACHE_DIR" 2>/dev/null || true; git config --global --add safe.directory "$RUNWAY_REPO_CACHE_DIR" 2>/dev/null || true; git config --global fetch.parallel 0 2>/dev/null || true; git config --global fetch.writeCommitGraph true 2>/dev/null || true; git config --global protocol.version 2 2>/dev/null || true; if [ -d "$RUNWAY_REPO_CACHE_DIR/.git" ]; then find "$RUNWAY_REPO_CACHE_DIR/.git" -maxdepth 2 -name '*.lock' -delete 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all http.https://github.com/.extraheader 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all credential.helper 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all core.hooksPath 2>/dev/null || true; if [ -d "$RUNWAY_REPO_CACHE_DIR/.git/hooks" ]; then find "$RUNWAY_REPO_CACHE_DIR/.git/hooks" -type f ! -name '*.sample' -delete 2>/dev/null || true; fi; if ! git -C "$RUNWAY_REPO_CACHE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then rm -rf "$RUNWAY_REPO_CACHE_DIR"/* "$RUNWAY_REPO_CACHE_DIR"/.[!.]* "$RUNWAY_REPO_CACHE_DIR"/..?* 2>/dev/null || true; fi; fi; fi;
 if [ -d /home/runner ]; then touch /home/runner/.env 2>/dev/null || true; for k in DOCKER_HOST RUNWAY_CACHE_DIR RUNWAY_REPO_CACHE_DIR RUNNER_TOOL_CACHE AGENT_TOOLSDIRECTORY GOMODCACHE GOCACHE NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR PIP_CACHE_DIR CARGO_HOME CCACHE_DIR SCCACHE_DIR DOCKER_BUILDKIT COMPOSE_DOCKER_CLI_BUILD BUILDX_NO_DEFAULT_ATTESTATIONS MAKEFLAGS GOMAXPROCS CARGO_BUILD_JOBS; do eval "val=\${$k:-}"; if [ -n "$val" ]; then if [ -f /home/runner/.env ] && grep -q "^${k}=" /home/runner/.env 2>/dev/null; then grep -v "^${k}=" /home/runner/.env > /home/runner/.env.tmp 2>/dev/null && mv /home/runner/.env.tmp /home/runner/.env 2>/dev/null || true; fi; printf '%s=%s\n' "$k" "$val" >> /home/runner/.env 2>/dev/null || true; fi; done; fi;
 if [ "${RUNWAY_DIND_PORT_PROXY:-}" = "1" ] && [ -x /usr/local/bin/runway-portfwd ]; then /usr/local/bin/runway-portfwd >/tmp/runway-portfwd.log 2>&1 & fi;
@@ -464,10 +465,12 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 		)
 	}
 
+	var repoName string
 	var repoCacheVolume string
 	var repoWorkPath string
 	if req.Pool.RepoCacheEnabled && req.Pool.CacheEnabled && !req.IsForkPR && strings.TrimSpace(req.RepoFullName) != "" && d.cache != nil {
-		if repoName := repoWorkSubdir(req.RepoFullName); repoName != "" {
+		if sub := repoWorkSubdir(req.RepoFullName); sub != "" {
+			repoName = sub
 			if repoKey := d.cache.RepoScopeKey(req.RepoFullName); repoKey != "" {
 				repoVolCandidate, _ := d.cache.AcquireRepoCacheSlot(repoKey)
 				existed := d.volumeExists(ctx, repoVolCandidate)
@@ -560,6 +563,13 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 			"Env":        []string{"DOCKER_TLS_CERTDIR="},
 			"Labels":     managedLabels,
 			"HostConfig": sidecarHostConfig,
+		}
+		if pod.volumeName != "" {
+			var initRepoName string
+			if repoCacheVolume != "" {
+				initRepoName = repoName
+			}
+			sidecarPayload["Entrypoint"] = []string{"/bin/sh", "-c", buildDinDWorkInitScript(initRepoName), "--"}
 		}
 
 		sidecarID, sidecarErr := d.createAndStartContainerWithCacheOpt(ctx, sidecarName, dindImage, sidecarPayload, req.Pool.ImageCacheEnabled)
@@ -1290,6 +1300,20 @@ func (d *DockerProvisioner) ensureRepoVolumePermissions(ctx context.Context, ima
 		}
 	}
 	d.cache.MarkVolumeHealed(repoVolume)
+}
+
+// buildDinDWorkInitScript prepares the shared /home/runner/_work volume non-recursively on the
+// DinD sidecar (running as root) so the non-root runner container (UID 1001) can write to _temp
+// and _work even though docker:dind initializes the empty volume root as 0:0 before runner starts.
+func buildDinDWorkInitScript(repoName string) string {
+	dirs := "/home/runner/_work /home/runner/_work/_temp /home/runner/_work/_tool /home/runner/_work/_actions"
+	if safe := strings.TrimSpace(repoName); safe != "" {
+		dirs += " /home/runner/_work/" + safe
+	}
+	return fmt.Sprintf(
+		"mkdir -p %s && chown 1001:1001 %s && chmod 0777 %s; if command -v dockerd-entrypoint.sh >/dev/null 2>&1; then exec dockerd-entrypoint.sh \"$@\"; else exec dockerd \"$@\"; fi",
+		dirs, dirs, dirs,
+	)
 }
 
 func (d *DockerProvisioner) Terminate(ctx context.Context, providerRef string) error {
