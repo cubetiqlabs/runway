@@ -61,9 +61,9 @@ RUN set -eux; \
       docker-compose-plugin \
       gh \
       nodejs; \
-    mkdir -p /opt/hostedtoolcache /home/runner/_work /runway-cache; \
+    mkdir -p /opt/hostedtoolcache /home/runner/_work /home/runner/_work/_temp /home/runner/_work/_tool /home/runner/_work/_actions /runway-cache; \
     chown -R runner:runner /opt/hostedtoolcache /home/runner/_work /runway-cache; \
-    chmod 0775 /opt/hostedtoolcache /home/runner/_work /runway-cache; \
+    chmod 0775 /opt/hostedtoolcache /home/runner/_work /home/runner/_work/_temp /home/runner/_work/_tool /home/runner/_work/_actions /runway-cache; \
     git lfs install --system; \
     make --version; \
     node --version; \

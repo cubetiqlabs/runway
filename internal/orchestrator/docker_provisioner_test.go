@@ -411,6 +411,41 @@ func TestDockerProvisionerIsolatedDinDRuncPod(t *testing.T) {
 		t.Fatalf("expected DOCKER_HOST=tcp://127.0.0.1:2375, got %v", envList)
 	}
 
+	var sidecarReq map[string]any
+	for name, reqBody := range creates {
+		if strings.HasPrefix(name, "runway-dind-") {
+			sidecarReq = reqBody
+			break
+		}
+	}
+	if sidecarReq == nil {
+		t.Fatal("expected DinD sidecar create payload")
+	}
+	epRaw, ok := sidecarReq["Entrypoint"].([]any)
+	if !ok || len(epRaw) < 4 || epRaw[0] != "/bin/sh" || epRaw[1] != "-c" || epRaw[3] != "--" {
+		t.Fatalf("expected DinD sidecar Entrypoint initializing _work before dockerd, got %v", sidecarReq["Entrypoint"])
+	}
+	initScript, _ := epRaw[2].(string)
+	for _, want := range []string{
+		"/home/runner/_work/_temp",
+		"/home/runner/_work/_tool",
+		"/home/runner/_work/_actions",
+		"chown 1001:1001",
+		"chmod 0777",
+		`exec dockerd-entrypoint.sh "$@"`,
+	} {
+		if !strings.Contains(initScript, want) {
+			t.Fatalf("expected sidecar init script to contain %q, got %q", want, initScript)
+		}
+	}
+	if strings.Contains(initScript, "chown -R") {
+		t.Fatalf("sidecar init script must not run recursive chown -R on /home/runner/_work: %q", initScript)
+	}
+	cmdRaw, _ := sidecarReq["Cmd"].([]any)
+	if len(cmdRaw) < 2 || cmdRaw[0] != "--host=tcp://127.0.0.1:2375" || cmdRaw[1] != "--tls=false" {
+		t.Fatalf("expected sidecar Cmd preserved, got %v", cmdRaw)
+	}
+
 	healthy, err := prov.Healthy(context.Background(), res.ProviderRef)
 	if err != nil || !healthy {
 		t.Fatalf("expected Healthy=true, got healthy=%v err=%v", healthy, err)
@@ -1045,6 +1080,19 @@ func TestDockerProvisionerRepoAndImageCachingAndGVisorFallback(t *testing.T) {
 	}
 	if !strings.Contains(res.ProviderRef, "d=runway-dind-cache-") {
 		t.Fatalf("expected DinD cache volume on fast pool with ImageCacheEnabled, got %q", res.ProviderRef)
+	}
+	var repoSidecar map[string]any
+	for _, body := range creates {
+		if img, _ := body["Image"].(string); img == defaultDinDImage {
+			repoSidecar = body
+			break
+		}
+	}
+	if repoSidecar == nil {
+		t.Fatal("expected DinD sidecar payload for repo cache test")
+	}
+	if ep, ok := repoSidecar["Entrypoint"].([]any); !ok || len(ep) < 3 || !strings.Contains(ep[2].(string), "/home/runner/_work/cubis-gh") {
+		t.Fatalf("expected sidecar init script to prepare /home/runner/_work/cubis-gh parent dir, got %v", repoSidecar["Entrypoint"])
 	}
 
 	// Verify Terminate releases repo & dind leases without deleting cache volumes.
