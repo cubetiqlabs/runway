@@ -1,7 +1,7 @@
 FROM ghcr.io/actions/actions-runner:latest
 
 LABEL org.opencontainers.image.source="https://github.com/cubetiqlabs/runway" \
-      org.opencontainers.image.description="Batteries-included GitHub Actions runner for Runway (Docker CLI, Compose v2, Buildx, Node.js 24, make, build-essential, gh, jq)" \
+      org.opencontainers.image.description="Batteries-included GitHub Actions runner for Runway (Docker CLI, Compose v2, Buildx, Node.js 24, Rust/rustup, make, build-essential, gh, jq)" \
       org.opencontainers.image.licenses="MIT"
 
 USER root
@@ -11,7 +11,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DOCKER_BUILDKIT=1 \
     COMPOSE_DOCKER_CLI_BUILD=1 \
     RUNNER_TOOL_CACHE=/opt/hostedtoolcache \
-    AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache
+    AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache \
+    RUSTUP_HOME=/home/runner/.rustup \
+    CARGO_HOME=/home/runner/.cargo \
+    PATH="/home/runner/.cargo/bin:${PATH}"
 
 RUN set -eux; \
     apt-get update; \
@@ -22,6 +25,7 @@ RUN set -eux; \
       lsb-release \
       build-essential \
       pkg-config \
+      libssl-dev \
       git \
       git-lfs \
       jq \
@@ -81,3 +85,18 @@ RUN python3 -m py_compile /usr/local/bin/runway-portfwd
 
 USER runner
 WORKDIR /home/runner
+
+RUN set -eux; \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- \
+      -y \
+      --no-modify-path \
+      --profile minimal \
+      --default-toolchain stable \
+      -c rustfmt \
+      -c clippy; \
+    rustup --version; \
+    rustup show active-toolchain; \
+    rustc --version; \
+    cargo --version; \
+    rustfmt --version; \
+    cargo clippy --version

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -141,8 +142,11 @@ func TestDockerProvisionerPullOn404AndClampResources(t *testing.T) {
 	if len(capturedCreate.Entrypoint) != 2 || capturedCreate.Entrypoint[0] != "/bin/sh" {
 		t.Fatalf("expected /bin/sh -c entrypoint, got %v", capturedCreate.Entrypoint)
 	}
-	if len(capturedCreate.Cmd) != 1 || !strings.Contains(capturedCreate.Cmd[0], "--jitconfig") || !strings.Contains(capturedCreate.Cmd[0], "unset ENCODED_JIT_CONFIG") || !strings.Contains(capturedCreate.Cmd[0], "/home/runner/.env") || !strings.Contains(capturedCreate.Cmd[0], "RUNNER_TOOL_CACHE") || !strings.Contains(capturedCreate.Cmd[0], "is_rw_exec_dir") {
+	if len(capturedCreate.Cmd) != 1 || !strings.Contains(capturedCreate.Cmd[0], "--jitconfig") || !strings.Contains(capturedCreate.Cmd[0], "unset ENCODED_JIT_CONFIG") || !strings.Contains(capturedCreate.Cmd[0], "/home/runner/.env") || !strings.Contains(capturedCreate.Cmd[0], "RUNNER_TOOL_CACHE") || !strings.Contains(capturedCreate.Cmd[0], "is_rw_exec_dir") || !strings.Contains(capturedCreate.Cmd[0], "/home/runner/.cargo/bin") || !strings.Contains(capturedCreate.Cmd[0], "${CARGO_HOME}/bin") || !strings.Contains(capturedCreate.Cmd[0], "RUSTUP_HOME") {
 		t.Fatalf("unexpected runner cmd: %v", capturedCreate.Cmd)
+	}
+	if out, err := exec.Command("sh", "-n", "-c", capturedCreate.Cmd[0]).CombinedOutput(); err != nil {
+		t.Fatalf("defaultRunnerCmd failed POSIX sh -n syntax check: %v (%s)", err, string(out))
 	}
 	if capturedCreate.HostConfig.NanoCpus != 2_000_000_000 {
 		t.Fatalf("expected NanoCpus clamped to 2 vCPU, got %d", capturedCreate.HostConfig.NanoCpus)
