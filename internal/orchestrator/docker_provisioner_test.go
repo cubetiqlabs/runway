@@ -142,7 +142,7 @@ func TestDockerProvisionerPullOn404AndClampResources(t *testing.T) {
 	if len(capturedCreate.Entrypoint) != 2 || capturedCreate.Entrypoint[0] != "/bin/sh" {
 		t.Fatalf("expected /bin/sh -c entrypoint, got %v", capturedCreate.Entrypoint)
 	}
-	if len(capturedCreate.Cmd) != 1 || !strings.Contains(capturedCreate.Cmd[0], "--jitconfig") || !strings.Contains(capturedCreate.Cmd[0], "unset ENCODED_JIT_CONFIG") || !strings.Contains(capturedCreate.Cmd[0], "/home/runner/.env") || !strings.Contains(capturedCreate.Cmd[0], "RUNNER_TOOL_CACHE") || !strings.Contains(capturedCreate.Cmd[0], "is_rw_exec_dir") || !strings.Contains(capturedCreate.Cmd[0], "/home/runner/.cargo/bin") || !strings.Contains(capturedCreate.Cmd[0], "${CARGO_HOME}/bin") || !strings.Contains(capturedCreate.Cmd[0], "RUSTUP_HOME") {
+	if len(capturedCreate.Cmd) != 1 || !strings.Contains(capturedCreate.Cmd[0], "--jitconfig") || !strings.Contains(capturedCreate.Cmd[0], "unset ENCODED_JIT_CONFIG") || !strings.Contains(capturedCreate.Cmd[0], "/home/runner/.env") || !strings.Contains(capturedCreate.Cmd[0], "RUNNER_TOOL_CACHE") || !strings.Contains(capturedCreate.Cmd[0], "is_rw_exec_dir") || !strings.Contains(capturedCreate.Cmd[0], "/home/runner/.cargo/bin") || !strings.Contains(capturedCreate.Cmd[0], "${CARGO_HOME}/bin") || !strings.Contains(capturedCreate.Cmd[0], "RUSTUP_HOME=/home/runner/.rustup") {
 		t.Fatalf("unexpected runner cmd: %v", capturedCreate.Cmd)
 	}
 	if out, err := exec.Command("sh", "-n", "-c", capturedCreate.Cmd[0]).CombinedOutput(); err != nil {
@@ -196,15 +196,29 @@ func TestDockerProvisionerMaybeRefreshLatest(t *testing.T) {
 		t.Fatal("timed out waiting for background :latest refresh pull")
 	}
 
-	// ImageCacheEnabled=true must skip background :latest refresh pulls.
+	// ImageCacheEnabled=true must skip background :latest refresh pulls for third-party images.
 	p.pullMu.Lock()
-	p.lastPulled["ghcr.io/cubetiqlabs/runway-runner:latest"] = time.Now().Add(-latestRefreshInterval - time.Minute)
+	p.lastPulled["docker:latest"] = time.Now().Add(-latestRefreshInterval - time.Minute)
 	p.pullMu.Unlock()
-	p.recordAndMaybeRefreshLatest("ghcr.io/cubetiqlabs/runway-runner:latest", false, true)
+	p.recordAndMaybeRefreshLatest("docker:latest", false, true)
 	select {
 	case got := <-pulled:
-		t.Fatalf("unexpected pull when imageCacheEnabled=true: %s", got)
+		t.Fatalf("unexpected pull for third-party image when imageCacheEnabled=true: %s", got)
 	case <-time.After(100 * time.Millisecond):
+	}
+
+	// ImageCacheEnabled=true must still refresh defaultRunnerImage :latest so tool updates propagate.
+	p.pullMu.Lock()
+	p.lastPulled[defaultRunnerImage] = time.Now().Add(-latestRefreshInterval - time.Minute)
+	p.pullMu.Unlock()
+	p.recordAndMaybeRefreshLatest(defaultRunnerImage, false, true)
+	select {
+	case got := <-pulled:
+		if got != defaultRunnerImage {
+			t.Fatalf("unexpected refreshed default image: %s", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for defaultRunnerImage refresh pull with imageCacheEnabled=true")
 	}
 
 	// Non-latest tag should not trigger a background pull.
@@ -217,6 +231,47 @@ func TestDockerProvisionerMaybeRefreshLatest(t *testing.T) {
 	case got := <-pulled:
 		t.Fatalf("unexpected pull for non-latest tag: %s", got)
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestDockerProvisionerPrewarmImages(t *testing.T) {
+	var pulled []string
+	var inspected []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
+			inspected = append(inspected, r.URL.Path)
+			if strings.Contains(r.URL.Path, "v1.0.0") {
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"Id":"sha256:pinned"}`)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/images/create":
+			pulled = append(pulled, r.URL.Query().Get("fromImage")+":"+r.URL.Query().Get("tag"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"status":"Pull complete"}`+"\n")
+		default:
+			t.Fatalf("unexpected docker request: %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer srv.Close()
+
+	p := NewDockerProvisioner(srv.URL)
+	p.PrewarmImages(context.Background(), []string{
+		defaultRunnerImage,
+		"ghcr.io/cubetiqlabs/runway-runner:v1.0.0",
+		"ghcr.io/cubetiqlabs/runway-runner:v2.0.0",
+	})
+
+	if len(pulled) != 2 || pulled[0] != defaultRunnerImage || pulled[1] != "ghcr.io/cubetiqlabs/runway-runner:v2.0.0" {
+		t.Fatalf("expected pulls for %s and v2.0.0 only, got pulled=%v inspected=%v", defaultRunnerImage, pulled, inspected)
+	}
+	p.pullMu.Lock()
+	_, recorded := p.lastPulled[defaultRunnerImage]
+	p.pullMu.Unlock()
+	if !recorded {
+		t.Fatalf("expected PrewarmImages to record lastPulled for %s", defaultRunnerImage)
 	}
 }
 

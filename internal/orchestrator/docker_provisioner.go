@@ -44,6 +44,7 @@ ensure_cache_var PIP_CACHE_DIR pip;
 ensure_cache_var CARGO_HOME cargo;
 if [ -n "${CARGO_HOME:-}" ] && is_rw_exec_dir "${CARGO_HOME}/bin"; then case ":$PATH:" in *":${CARGO_HOME}/bin:"*) ;; *) PATH="${CARGO_HOME}/bin:$PATH" ;; esac; export PATH; fi;
 if [ -d /home/runner/.cargo/bin ]; then case ":$PATH:" in *":/home/runner/.cargo/bin:"*) ;; *) PATH="$PATH:/home/runner/.cargo/bin" ;; esac; export PATH; fi;
+if [ -z "${RUSTUP_HOME:-}" ] && [ -d /home/runner/.rustup ]; then RUSTUP_HOME=/home/runner/.rustup; export RUSTUP_HOME; fi;
 ensure_cache_var CCACHE_DIR ccache;
 ensure_cache_var SCCACHE_DIR sccache;
 if [ -n "${RUNNER_TOOL_CACHE:-}" ]; then
@@ -1513,19 +1514,29 @@ func (d *DockerProvisioner) PrewarmImages(ctx context.Context, images []string) 
 		}
 		seen[img] = struct{}{}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/images/%s/json", d.baseURL, url.PathEscape(img)), nil)
-		if err != nil {
-			continue
-		}
-		resp, err := d.client.Do(req)
-		if err == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
+		_, tag := splitImageRepoTag(img)
+		if tag != "latest" {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/images/%s/json", d.baseURL, url.PathEscape(img)), nil)
+			if err != nil {
 				continue
 			}
+			resp, err := d.client.Do(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					continue
+				}
+			}
 		}
-		_ = d.pullImage(ctx, img)
+		if err := d.pullImage(ctx, img); err == nil && tag == "latest" {
+			d.pullMu.Lock()
+			if d.lastPulled == nil {
+				d.lastPulled = make(map[string]time.Time)
+			}
+			d.lastPulled[img] = time.Now()
+			d.pullMu.Unlock()
+		}
 	}
 }
 
@@ -1729,8 +1740,10 @@ func (d *DockerProvisioner) Healthy(ctx context.Context, providerRef string) (bo
 }
 
 // recordAndMaybeRefreshLatest tracks when an image was last pulled and triggers
-// a non-blocking background pull for :latest images older than latestRefreshInterval
-// unless pool-level ImageCacheEnabled keeps the current local image cached until prune/drain.
+// a non-blocking background pull for :latest images older than latestRefreshInterval.
+// When pool-level ImageCacheEnabled is true, third-party :latest images stay cached
+// until prune/drain, while defaultRunnerImage still refreshes periodically so tool
+// updates propagate automatically.
 func (d *DockerProvisioner) recordAndMaybeRefreshLatest(image string, pulledNow, imageCacheEnabled bool) {
 	_, tag := splitImageRepoTag(image)
 	if tag != "latest" {
@@ -1750,7 +1763,7 @@ func (d *DockerProvisioner) recordAndMaybeRefreshLatest(image string, pulledNow,
 		d.pullMu.Unlock()
 		return
 	}
-	if imageCacheEnabled {
+	if imageCacheEnabled && !strings.EqualFold(strings.TrimSpace(image), defaultRunnerImage) {
 		if _, ok := d.lastPulled[image]; !ok {
 			d.lastPulled[image] = now
 		}

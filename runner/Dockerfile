@@ -100,3 +100,13 @@ RUN set -eux; \
     cargo --version; \
     rustfmt --version; \
     cargo clippy --version
+
+USER root
+RUN set -eux; \
+    for bin in /home/runner/.cargo/bin/*; do \
+      [ -x "$bin" ] && ln -sf "$bin" "/usr/local/bin/$(basename "$bin")"; \
+    done
+
+USER runner
+WORKDIR /home/runner
+RUN env -i HOME=/home/runner PATH=/usr/local/bin:/usr/bin:/bin rustup show active-toolchain
