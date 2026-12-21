@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -125,6 +126,25 @@ func (o *Orchestrator) Start(ctx context.Context) {
 	}
 	o.wg.Add(1)
 	go o.reconcileLoop(ctx)
+
+	if o.cfg.PrewarmImages && strings.EqualFold(strings.TrimSpace(o.cfg.Provider), "docker") {
+		if dp, ok := o.provisioners["docker"].(*DockerProvisioner); ok {
+			imgs := []string{}
+			defaultImg := strings.TrimSpace(o.cfg.DefaultImage)
+			if defaultImg == "" {
+				defaultImg = defaultRunnerImage
+			}
+			imgs = append(imgs, defaultImg)
+			if o.cfg.RunnerIsolatedDinD && strings.TrimSpace(o.cfg.DinDImage) != "" {
+				imgs = append(imgs, strings.TrimSpace(o.cfg.DinDImage))
+			}
+			go func() {
+				preCtx, preCancel := context.WithTimeout(ctx, 4*time.Minute)
+				defer preCancel()
+				dp.PrewarmImages(preCtx, imgs)
+			}()
+		}
+	}
 }
 
 func (o *Orchestrator) lifecycleCtx() context.Context {
