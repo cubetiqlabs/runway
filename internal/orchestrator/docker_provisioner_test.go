@@ -2246,7 +2246,26 @@ func TestDockerProvisionerHostSharedAssetsAcrossReposAndForkIsolation(t *testing
 		t.Fatalf("expected shared assets counted in CacheVolumeCount (>=5), got %d", usage.CacheVolumeCount)
 	}
 
-	// 5. PruneCache("build_cache") removes shared assets and rustup sibling .complete marker.
+	// 4b. While resB and resFork are active, PruneCache("build_cache") must protect active build cache and shared assets.
+	if _, err := prov.PruneCache(context.Background(), "build_cache"); err != nil {
+		t.Fatalf("PruneCache(build_cache) while active: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cacheDir, "build", scopeB)); err != nil {
+		t.Fatalf("expected active repo B build cache preserved during PruneCache: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cacheDir, "shared", "playwright", "chromium-1148")); err != nil {
+		t.Fatalf("expected shared playwright preserved while tool slot active: %v", err)
+	}
+
+	// Terminate active jobs before pruning build_cache.
+	if err := prov.Terminate(context.Background(), resB.ProviderRef); err != nil {
+		t.Fatalf("terminate repo B: %v", err)
+	}
+	if err := prov.Terminate(context.Background(), resFork.ProviderRef); err != nil {
+		t.Fatalf("terminate fork PR: %v", err)
+	}
+
+	// 5. PruneCache("build_cache") removes shared assets and rustup sibling .complete marker once jobs terminate.
 	report, err := prov.PruneCache(context.Background(), "build_cache")
 	if err != nil {
 		t.Fatalf("PruneCache(build_cache): %v", err)
@@ -2262,6 +2281,177 @@ func TestDockerProvisionerHostSharedAssetsAcrossReposAndForkIsolation(t *testing
 	} {
 		if _, err := os.Stat(gone); !os.IsNotExist(err) {
 			t.Fatalf("expected %s pruned by build_cache, err=%v", gone, err)
+		}
+	}
+}
+
+func TestDockerProvisionerLiveWorkAndCacheProtectedDuringGCAndPrune(t *testing.T) {
+	cacheDir := t.TempDir()
+	backdate := func(p string, age time.Duration) {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		if err := os.WriteFile(filepath.Join(p, "data.bin"), make([]byte, 1024*1024), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+		ts := time.Now().UTC().Add(-age)
+		marker := filepath.Join(p, hostLastUsedMarker)
+		_ = os.WriteFile(marker, []byte{}, 0o666)
+		_ = os.Chtimes(marker, ts, ts)
+		_ = os.Chtimes(p, ts, ts)
+	}
+
+	var containersStatus int = http.StatusOK
+	var containersResp []map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{"NCPU": 4, "MemTotal": int64(8) * 1024 * 1024 * 1024})
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"Id":"cid-live-1"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/containers/"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/containers/json":
+			if containersStatus != http.StatusOK {
+				w.WriteHeader(containersStatus)
+				_, _ = w.Write([]byte(`{"message":"docker down"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(containersResp)
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ContainersDeleted": []string{}, "SpaceReclaimed": 0})
+		case r.Method == http.MethodGet && r.URL.Path == "/system/df":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/volumes":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/build/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"SpaceReclaimed": 0})
+		case r.Method == http.MethodPost && r.URL.Path == "/volumes/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"VolumesDeleted": []string{}, "SpaceReclaimed": 0})
+		case r.Method == http.MethodPost && r.URL.Path == "/images/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ImagesDeleted": []any{}, "SpaceReclaimed": 0})
+		default:
+			t.Fatalf("unexpected docker request: %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer ts.Close()
+
+	// 1. Active provisioned job whose work dir is aged >5m must survive EnforceCacheBudget and PruneCache("all").
+	prov := NewDockerProvisionerWithOptions(ts.URL, DockerOptions{
+		MountDockerSocket: true,
+		CacheEnabled:      true,
+		CacheDir:          cacheDir,
+		SandboxRuntime:    "none",
+	})
+	runnerID := uuid.New()
+	shortID := strings.ReplaceAll(runnerID.String(), "-", "")[:12]
+	res, err := prov.Provision(context.Background(), ProvisionRequest{
+		RunnerID:         runnerID,
+		RunnerName:       "runway-live-1",
+		EncodedJITConfig: "jit-live",
+		RepoFullName:     "org/live-repo",
+		Pool: domain.RunnerPool{
+			Slug:           "runway-ubuntu-4vcpu",
+			ContainerImage: "ghcr.io/cubetiqlabs/runway-runner:latest",
+			VCPU:           2,
+			MemoryMB:       2048,
+			CacheEnabled:   true,
+			CacheScope:     "repo",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Provision failed: %v", err)
+	}
+	liveWorkDir := filepath.Join(cacheDir, "work", shortID)
+	backdate(liveWorkDir, 20*time.Minute)
+	if _, err := prov.EnforceCacheBudget(context.Background(), CacheBudgetOptions{MaxBytes: 1, DiskHighWaterPct: 101}); err != nil {
+		t.Fatalf("EnforceCacheBudget failed: %v", err)
+	}
+	if _, err := os.Stat(liveWorkDir); err != nil {
+		t.Fatalf("expected active leased work dir preserved during EnforceCacheBudget: %v", err)
+	}
+	if _, err := prov.PruneCache(context.Background(), "all"); err != nil {
+		t.Fatalf("PruneCache(all) failed: %v", err)
+	}
+	if _, err := os.Stat(liveWorkDir); err != nil {
+		t.Fatalf("expected active leased work dir preserved during PruneCache(all): %v", err)
+	}
+	if err := prov.Terminate(context.Background(), res.ProviderRef); err != nil {
+		t.Fatalf("Terminate failed: %v", err)
+	}
+
+	// 2. Fresh DockerProvisioner (simulates agent restart with empty in-memory leases):
+	// Layer 2 /containers/json mount inspection must protect active and sibling-mounted dirs while removing orphan.
+	restartProv := NewDockerProvisionerWithOptions(ts.URL, DockerOptions{
+		MountDockerSocket: true,
+		CacheEnabled:      true,
+		CacheDir:          cacheDir,
+		SandboxRuntime:    "none",
+	})
+	activeWork := filepath.Join(cacheDir, "work", "active123456")
+	siblingWork := filepath.Join(cacheDir, "work", "sibling12345")
+	orphanWork := filepath.Join(cacheDir, "work", "orphan123456")
+	activeBuild := filepath.Join(cacheDir, "build", "r-active")
+	activePW := filepath.Join(cacheDir, "shared", "playwright", "chromium-1200")
+	backdate(activeWork, 20*time.Minute)
+	backdate(siblingWork, 20*time.Minute)
+	backdate(orphanWork, 20*time.Minute)
+	backdate(activeBuild, 20*time.Minute)
+	backdate(activePW, 20*time.Minute)
+
+	containersResp = []map[string]any{
+		{
+			"Id":     "runner-active",
+			"State":  "running",
+			"Labels": map[string]string{"runway.managed": "true", "runway.runner_id": "active123456"},
+			"Mounts": []map[string]any{
+				{"Source": activeWork},
+				{"Source": activeBuild},
+				{"Source": filepath.Join(cacheDir, "shared", "playwright")},
+			},
+		},
+		{
+			"Id":     "sibling-trivy",
+			"State":  "running",
+			"Labels": map[string]string{},
+			"Mounts": []map[string]any{
+				{"Source": filepath.Join(siblingWork, "repo", "sub")},
+			},
+		},
+	}
+
+	if _, err := restartProv.EnforceCacheBudget(context.Background(), CacheBudgetOptions{MaxBytes: 1, DiskHighWaterPct: 101}); err != nil {
+		t.Fatalf("restart EnforceCacheBudget failed: %v", err)
+	}
+	for _, keep := range []string{activeWork, siblingWork, activeBuild, activePW} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("expected live-mounted dir %s preserved after restart GC: %v", keep, err)
+		}
+	}
+	if _, err := os.Stat(orphanWork); !os.IsNotExist(err) {
+		t.Fatalf("expected truly orphaned work dir %s evicted, err=%v", orphanWork, err)
+	}
+
+	// 3. Fail-safe: when /containers/json returns 500, host-backed dirs must NOT be deleted.
+	failWork := filepath.Join(cacheDir, "work", "failsafe1234")
+	failBuild := filepath.Join(cacheDir, "build", "r-failsafe")
+	backdate(failWork, 20*time.Minute)
+	backdate(failBuild, 20*time.Minute)
+	containersStatus = http.StatusInternalServerError
+
+	if _, err := restartProv.EnforceCacheBudget(context.Background(), CacheBudgetOptions{MaxBytes: 1, DiskHighWaterPct: 101}); err != nil {
+		t.Fatalf("fail-safe EnforceCacheBudget failed: %v", err)
+	}
+	if _, err := restartProv.PruneCache(context.Background(), "all"); err != nil {
+		t.Fatalf("fail-safe PruneCache(all) failed: %v", err)
+	}
+	for _, keep := range []string{failWork, failBuild} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("expected host dir %s preserved when Docker API fails: %v", keep, err)
 		}
 	}
 }

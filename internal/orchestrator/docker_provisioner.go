@@ -111,6 +111,8 @@ type dockerPodRef struct {
 	dindSlotVol   string
 	repoSlotVol   string
 	toolSlotLease string
+	buildCacheVol string
+	gitObjVol     string
 }
 
 // DockerProvisioner speaks directly to the Docker Engine socket or TCP/HTTP API with zero heavy SDK deps.
@@ -468,6 +470,8 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 				existed := statErr == nil
 				if prepErr := prepareHostDirForRunner(buildHostDir, []string{"gomod", "gocache", "npm", "bun", "pip", "cargo", "ccache", "sccache", "toolcache", "rustup"}); prepErr == nil {
 					cacheVolume = volCandidate
+					pod.buildCacheVol = cacheVolume
+					d.cache.AcquireActiveLease(cacheVolume)
 					d.cache.TrackVolumeHitMiss(cacheVolume, existed)
 					if req.IsForkPR {
 						binds = append(binds, buildHostDir+":/runway-cache:ro")
@@ -506,6 +510,8 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 					"runway.cache_key": cacheScopeKey,
 				}); volErr == nil && createdCacheVol != "" {
 					cacheVolume = createdCacheVol
+					pod.buildCacheVol = cacheVolume
+					d.cache.AcquireActiveLease(cacheVolume)
 					d.cache.TrackVolumeHitMiss(cacheVolume, existed)
 					if req.IsForkPR {
 						binds = append(binds, cacheVolume+":/runway-cache:ro")
@@ -537,10 +543,12 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 	var repoWorkPath string
 	var gitObjBindSrc string
 	var gitObjMountDir string
+	var gitObjVolKey string
 	if req.Pool.RepoCacheEnabled && req.Pool.CacheEnabled && !req.IsForkPR && strings.TrimSpace(req.RepoFullName) != "" && d.cache != nil {
 		if sub := repoWorkSubdir(req.RepoFullName); sub != "" {
 			repoName = sub
 			if repoKey := d.cache.RepoScopeKey(req.RepoFullName); repoKey != "" {
+				gitObjVolKey = d.cache.GitObjectsVolumeName(repoKey)
 				if hostDockerMode && hostWorkBase != "" {
 					// Keep /home/runner/_work as a single host-matching path so `docker run -v $PWD:/src`
 					// and `docker compose up` resolve accurately on the host daemon, while still sharing
@@ -686,10 +694,17 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 			}
 		}
 	}
+	if pod.volumeName != "" && d.cache != nil {
+		d.cache.AcquireActiveLease(pod.volumeName)
+	}
 	if repoCacheBindSrc != "" && repoWorkPath != "" {
 		binds = append(binds, repoCacheBindSrc+":"+repoWorkPath)
 	}
 	if gitObjBindSrc != "" && gitObjMountDir != "" {
+		if gitObjVolKey != "" && d.cache != nil {
+			pod.gitObjVol = gitObjVolKey
+			d.cache.AcquireActiveLease(gitObjVolKey)
+		}
 		binds = append(binds, gitObjBindSrc+":"+gitObjMountDir)
 	}
 
@@ -851,7 +866,7 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 
 	containerID, err := d.createAndStartContainerWithCacheOpt(ctx, req.RunnerName, image, payload, req.Pool.ImageCacheEnabled)
 	if err != nil {
-		if pod.sidecarID != "" || pod.networkID != "" || pod.volumeName != "" || pod.toolSlotLease != "" || pod.repoSlotVol != "" || pod.dindSlotVol != "" {
+		if pod.sidecarID != "" || pod.networkID != "" || pod.volumeName != "" || pod.toolSlotLease != "" || pod.repoSlotVol != "" || pod.dindSlotVol != "" || pod.buildCacheVol != "" || pod.gitObjVol != "" {
 			_ = d.Terminate(context.Background(), formatProviderRef(pod))
 		}
 		return nil, err
@@ -1354,10 +1369,10 @@ func splitImageRepoTag(image string) (repo, tag string) {
 }
 
 func formatProviderRef(pod dockerPodRef) string {
-	if pod.sidecarID == "" && pod.networkID == "" && pod.volumeName == "" && pod.dindSlotVol == "" && pod.repoSlotVol == "" && pod.toolSlotLease == "" {
+	if pod.sidecarID == "" && pod.networkID == "" && pod.volumeName == "" && pod.dindSlotVol == "" && pod.repoSlotVol == "" && pod.toolSlotLease == "" && pod.buildCacheVol == "" && pod.gitObjVol == "" {
 		return pod.containerID
 	}
-	parts := make([]string, 0, 7)
+	parts := make([]string, 0, 9)
 	if pod.containerID != "" {
 		parts = append(parts, "c="+pod.containerID)
 	}
@@ -1378,6 +1393,12 @@ func formatProviderRef(pod dockerPodRef) string {
 	}
 	if pod.toolSlotLease != "" {
 		parts = append(parts, "t="+pod.toolSlotLease)
+	}
+	if pod.buildCacheVol != "" {
+		parts = append(parts, "b="+pod.buildCacheVol)
+	}
+	if pod.gitObjVol != "" {
+		parts = append(parts, "g="+pod.gitObjVol)
 	}
 	return "pod:" + strings.Join(parts, ",")
 }
@@ -1408,6 +1429,10 @@ func parseProviderRef(raw string) dockerPodRef {
 			pod.repoSlotVol = v
 		case "t":
 			pod.toolSlotLease = v
+		case "b":
+			pod.buildCacheVol = v
+		case "g":
+			pod.gitObjVol = v
 		}
 	}
 	return pod
@@ -1787,6 +1812,21 @@ func (d *DockerProvisioner) Terminate(ctx context.Context, providerRef string) e
 		hostWorkBase = strings.TrimSpace(d.opts.WorkDir)
 	}
 	isGitObjOnly := strings.HasPrefix(pod.repoSlotVol, "gitobj:")
+
+	// 1. Stop/remove runner and sidecar containers before promoting caches or deleting work dirs.
+	var errs []error
+	if pod.containerID != "" {
+		if err := d.removeContainer(ctx, pod.containerID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if pod.sidecarID != "" {
+		if err := d.removeContainer(ctx, pod.sidecarID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	// 2. Sync packs and promote shared caches while leases are still held and workHostDir still exists.
 	if hostCacheRoot != "" {
 		if isGitObjOnly && hostWorkBase != "" && strings.HasPrefix(pod.volumeName, "host-work-") {
 			repoKey := strings.TrimPrefix(pod.repoSlotVol, "gitobj:")
@@ -1832,26 +1872,8 @@ func (d *DockerProvisioner) Terminate(ctx context.Context, providerRef string) e
 			}
 		}
 	}
-	if pod.dindSlotVol != "" && d.cache != nil {
-		d.cache.ReleaseDinDCacheSlot(pod.dindSlotVol)
-	}
-	if pod.repoSlotVol != "" && !isGitObjOnly && d.cache != nil {
-		d.cache.ReleaseRepoCacheSlot(pod.repoSlotVol)
-	}
-	if pod.toolSlotLease != "" && d.cache != nil {
-		d.cache.ReleaseToolCacheSlot(pod.toolSlotLease)
-	}
-	var errs []error
-	if pod.containerID != "" {
-		if err := d.removeContainer(ctx, pod.containerID); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if pod.sidecarID != "" {
-		if err := d.removeContainer(ctx, pod.sidecarID); err != nil {
-			errs = append(errs, err)
-		}
-	}
+
+	// 3. Remove network and ephemeral work volume/directory.
 	if pod.networkID != "" {
 		if err := d.removeNetwork(ctx, pod.networkID); err != nil {
 			errs = append(errs, err)
@@ -1869,6 +1891,28 @@ func (d *DockerProvisioner) Terminate(ctx context.Context, providerRef string) e
 			if err := d.removeVolume(ctx, pod.volumeName); err != nil {
 				errs = append(errs, err)
 			}
+		}
+	}
+
+	// 4. Release all slot and ref-counted active leases last.
+	if d.cache != nil {
+		if pod.dindSlotVol != "" {
+			d.cache.ReleaseDinDCacheSlot(pod.dindSlotVol)
+		}
+		if pod.repoSlotVol != "" && !isGitObjOnly {
+			d.cache.ReleaseRepoCacheSlot(pod.repoSlotVol)
+		}
+		if pod.toolSlotLease != "" {
+			d.cache.ReleaseToolCacheSlot(pod.toolSlotLease)
+		}
+		if pod.volumeName != "" {
+			d.cache.ReleaseActiveLease(pod.volumeName)
+		}
+		if pod.buildCacheVol != "" {
+			d.cache.ReleaseActiveLease(pod.buildCacheVol)
+		}
+		if pod.gitObjVol != "" {
+			d.cache.ReleaseActiveLease(pod.gitObjVol)
 		}
 	}
 	return errors.Join(errs...)
@@ -2426,8 +2470,109 @@ func (d *DockerProvisioner) isCacheItemLeased(kind, name string) bool {
 	if d.cache == nil || name == "" {
 		return false
 	}
-	if kind == "dind" || kind == "repo" {
-		return d.cache.IsVolumeLeased(name)
+	if d.cache.IsVolumeLeased(name) {
+		return true
+	}
+	if kind == "shared_asset" && d.cache.HasActiveToolSlots() {
+		return true
+	}
+	if kind == "build" {
+		if scopeKey := strings.TrimPrefix(name, "runway-cache-"); scopeKey != name && d.cache.HasActiveToolSlotsForScope(scopeKey) {
+			return true
+		}
+	}
+	return false
+}
+
+type activeDockerState struct {
+	verified       bool
+	hostMountPaths []string
+	volumeNames    map[string]bool
+	runnerShortIDs map[string]bool
+}
+
+func (d *DockerProvisioner) inspectActiveDockerState(ctx context.Context) activeDockerState {
+	state := activeDockerState{
+		volumeNames:    make(map[string]bool),
+		runnerShortIDs: make(map[string]bool),
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.baseURL+"/containers/json", nil)
+	if err != nil {
+		return state
+	}
+	resp, err := d.pullClient.Do(req)
+	if err != nil {
+		return state
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return state
+	}
+	var list []struct {
+		State  string            `json:"State"`
+		Labels map[string]string `json:"Labels"`
+		Mounts []struct {
+			Name   string `json:"Name"`
+			Source string `json:"Source"`
+		} `json:"Mounts"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&list); err != nil {
+		return state
+	}
+	state.verified = true
+	for _, c := range list {
+		st := strings.ToLower(strings.TrimSpace(c.State))
+		if st == "exited" || st == "dead" || st == "removing" {
+			continue
+		}
+		for _, m := range c.Mounts {
+			if src := strings.TrimSpace(m.Source); src != "" {
+				state.hostMountPaths = append(state.hostMountPaths, filepath.Clean(src))
+			}
+			if name := strings.TrimSpace(m.Name); name != "" {
+				state.volumeNames[name] = true
+			}
+		}
+		if rid := strings.TrimSpace(c.Labels["runway.runner_id"]); rid != "" {
+			state.runnerShortIDs[rid] = true
+			shortID := strings.ReplaceAll(rid, "-", "")
+			if len(shortID) > 12 {
+				shortID = shortID[:12]
+			}
+			if shortID != "" {
+				state.runnerShortIDs[shortID] = true
+			}
+		}
+	}
+	return state
+}
+
+func (s activeDockerState) isItemActive(item cacheItemEntry) bool {
+	if !s.verified {
+		// Fail-safe: never delete host-backed directories when Docker cannot be queried.
+		return item.hostPath != ""
+	}
+	if item.name != "" && s.volumeNames[item.name] {
+		return true
+	}
+	if item.kind == "work" {
+		sid := strings.TrimPrefix(item.name, "host-work-")
+		if sid == item.name {
+			sid = strings.TrimPrefix(item.name, "runway-work-")
+		}
+		if sid != "" && sid != item.name && s.runnerShortIDs[sid] {
+			return true
+		}
+	}
+	if item.hostPath != "" {
+		cleanItem := filepath.Clean(item.hostPath)
+		sep := string(filepath.Separator)
+		for _, src := range s.hostMountPaths {
+			if src == cleanItem || strings.HasPrefix(src, cleanItem+sep) || strings.HasPrefix(cleanItem, src+sep) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -2516,12 +2661,14 @@ func (d *DockerProvisioner) listHostCacheItems(ctx context.Context, root string)
 					continue
 				}
 				p := filepath.Join(toolDir, verEnt.Name())
+				name := "shared-toolcache-" + toolEnt.Name() + "-" + verEnt.Name()
 				items = append(items, cacheItemEntry{
 					kind:      "shared_asset",
-					name:      "shared-toolcache-" + toolEnt.Name() + "-" + verEnt.Name(),
+					name:      name,
 					hostPath:  p,
 					sizeBytes: measureMountpointBytes(ctx, p),
 					lastUsed:  HostEntryLastUsed(p),
+					leased:    d.isCacheItemLeased("shared_asset", name),
 				})
 			}
 		}
@@ -2532,12 +2679,14 @@ func (d *DockerProvisioner) listHostCacheItems(ctx context.Context, root string)
 				continue
 			}
 			p := filepath.Join(root, "shared", "rustup", "toolchains", tcEnt.Name())
+			name := "shared-rustup-" + tcEnt.Name()
 			items = append(items, cacheItemEntry{
 				kind:      "shared_asset",
-				name:      "shared-rustup-" + tcEnt.Name(),
+				name:      name,
 				hostPath:  p,
 				sizeBytes: measureMountpointBytes(ctx, p),
 				lastUsed:  HostEntryLastUsed(p),
+				leased:    d.isCacheItemLeased("shared_asset", name),
 			})
 		}
 	}
@@ -2547,12 +2696,14 @@ func (d *DockerProvisioner) listHostCacheItems(ctx context.Context, root string)
 				continue
 			}
 			p := filepath.Join(root, "shared", "playwright", pwEnt.Name())
+			name := "shared-playwright-" + pwEnt.Name()
 			items = append(items, cacheItemEntry{
 				kind:      "shared_asset",
-				name:      "shared-playwright-" + pwEnt.Name(),
+				name:      name,
 				hostPath:  p,
 				sizeBytes: measureMountpointBytes(ctx, p),
 				lastUsed:  HostEntryLastUsed(p),
+				leased:    d.isCacheItemLeased("shared_asset", name),
 			})
 		}
 	}
@@ -2716,11 +2867,21 @@ func (d *DockerProvisioner) ReapOrphanedContainers(ctx context.Context) int {
 		if c.ID == "" {
 			continue
 		}
+		rid := strings.TrimSpace(c.Labels["runway.runner_id"])
+		shortID := strings.ReplaceAll(rid, "-", "")
+		if len(shortID) > 12 {
+			shortID = shortID[:12]
+		}
+		if d.cache != nil && shortID != "" && (d.cache.IsActiveLeased("host-work-"+shortID) || d.cache.IsActiveLeased("runway-work-"+shortID)) {
+			continue
+		}
+		if strings.EqualFold(c.State, "created") && (c.Created > 0 && nowSec-c.Created <= 60) {
+			continue
+		}
 		shouldRemove := false
 		if !strings.EqualFold(c.State, "running") {
 			shouldRemove = true
 		} else if isSidecar(c.Labels, c.Names) {
-			rid := strings.TrimSpace(c.Labels["runway.runner_id"])
 			if !activeRunners[rid] && (c.Created > 0 && nowSec-c.Created > 60) {
 				shouldRemove = true
 			}
@@ -2745,6 +2906,7 @@ func (d *DockerProvisioner) PruneCache(ctx context.Context, scope string) (Prune
 
 	// Reap orphaned DinD sidecars and exited runway containers first so volume refs are released.
 	_ = d.ReapOrphanedContainers(ctx)
+	activeState := d.inspectActiveDockerState(ctx)
 	var freedBytes int64
 	_, containerReclaimed := d.pruneStoppedRunwayContainers(ctx)
 	freedBytes += containerReclaimed
@@ -2753,6 +2915,11 @@ func (d *DockerProvisioner) PruneCache(ctx context.Context, scope string) (Prune
 	allItems := dockerItems
 	if hostCacheRoot := strings.TrimSpace(d.opts.CacheDir); hostCacheRoot != "" {
 		allItems = append(allItems, d.listHostCacheItems(ctx, hostCacheRoot)...)
+	}
+	for i := range allItems {
+		if activeState.isItemActive(allItems[i]) {
+			allItems[i].leased = true
+		}
 	}
 
 	pruneNamed := normScope == "all" || normScope == "build_cache" || normScope == "repo_cache" || normScope == "dind_cache" || normScope == "docker_unused"
@@ -2825,6 +2992,7 @@ func (d *DockerProvisioner) EnforceCacheBudget(ctx context.Context, opts CacheBu
 	}
 
 	_ = d.ReapOrphanedContainers(ctx)
+	activeState := d.inspectActiveDockerState(ctx)
 	var freedBytes int64
 	_, containerReclaimed := d.pruneStoppedRunwayContainers(ctx)
 	freedBytes += containerReclaimed
@@ -2834,6 +3002,11 @@ func (d *DockerProvisioner) EnforceCacheBudget(ctx context.Context, opts CacheBu
 	hostCacheRoot := strings.TrimSpace(d.opts.CacheDir)
 	if hostCacheRoot != "" {
 		allItems = append(allItems, d.listHostCacheItems(ctx, hostCacheRoot)...)
+	}
+	for i := range allItems {
+		if activeState.isItemActive(allItems[i]) {
+			allItems[i].leased = true
+		}
 	}
 
 	// Always evict orphaned unleased work directories/volumes older than 5 minutes.

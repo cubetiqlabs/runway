@@ -102,6 +102,10 @@ func (e *NativeExecutor) PruneCache(_ context.Context, scope string) (CachePrune
 
 	var freedBytes int64
 	for _, root := range pruneRoots {
+		baseName := filepath.Base(root)
+		if baseName == "shared" && e.cache != nil && e.cache.HasActiveToolSlots() {
+			continue
+		}
 		entries, err := os.ReadDir(root)
 		if err != nil {
 			continue
@@ -109,6 +113,14 @@ func (e *NativeExecutor) PruneCache(_ context.Context, scope string) (CachePrune
 		for _, ent := range entries {
 			if !ent.IsDir() {
 				continue
+			}
+			if e.cache != nil {
+				if baseName == "build-cache" && e.cache.HasActiveToolSlotsForScope(ent.Name()) {
+					continue
+				}
+				if baseName == "repo-cache" && e.cache.HasActiveRepoSlotsForKey(ent.Name()) {
+					continue
+				}
 			}
 			dirPath := filepath.Join(root, ent.Name())
 			sz := dirBytes(dirPath)
@@ -140,6 +152,7 @@ func (e *NativeExecutor) EnforceCacheBudget(_ context.Context, maxGB int, _ int)
 	var items []entry
 	var total int64
 	for _, root := range []string{filepath.Join(base, "repo-cache"), filepath.Join(base, "build-cache")} {
+		baseName := filepath.Base(root)
 		dirEntries, err := os.ReadDir(root)
 		if err != nil {
 			continue
@@ -147,6 +160,14 @@ func (e *NativeExecutor) EnforceCacheBudget(_ context.Context, maxGB int, _ int)
 		for _, ent := range dirEntries {
 			if !ent.IsDir() {
 				continue
+			}
+			if e.cache != nil {
+				if baseName == "build-cache" && e.cache.HasActiveToolSlotsForScope(ent.Name()) {
+					continue
+				}
+				if baseName == "repo-cache" && e.cache.HasActiveRepoSlotsForKey(ent.Name()) {
+					continue
+				}
 			}
 			p := filepath.Join(root, ent.Name())
 			sz := dirBytes(p)
