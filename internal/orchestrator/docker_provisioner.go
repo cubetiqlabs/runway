@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,7 +33,7 @@ const (
 const defaultRunnerCmd = `set -e; umask 0022; JIT="$ENCODED_JIT_CONFIG"; unset ENCODED_JIT_CONFIG;
 is_rw_dir() { d="$1"; [ -n "$d" ] || return 1; mkdir -p "$d" 2>/dev/null || return 1; t="$d/.rw-probe-$$"; touch "$t" 2>/dev/null || return 1; rm -f "$t" 2>/dev/null || true; return 0; };
 is_rw_exec_dir() { d="$1"; is_rw_dir "$d" || return 1; t="$d/.rw-exec-$$"; printf '#!/bin/sh\nexit 0\n' > "$t" 2>/dev/null || return 1; chmod 0755 "$t" 2>/dev/null || { rm -f "$t"; return 1; }; "$t" >/dev/null 2>&1 || { rm -f "$t"; return 1; }; rm -f "$t" 2>/dev/null || true; return 0; };
-FALLBACK_TOOL_CACHE=/home/runner/_work/_tool; [ -d /home/runner ] || FALLBACK_TOOL_CACHE="$(pwd)/_work/_tool";
+FALLBACK_TOOL_CACHE="${RUNWAY_HOST_WORK_DIR:-/home/runner/_work}/_tool"; [ -d "${RUNWAY_HOST_WORK_DIR:-/home/runner}" ] || FALLBACK_TOOL_CACHE="$(pwd)/_work/_tool";
 FALLBACK_CACHE_BASE=/tmp/runway-cache;
 if [ -n "${RUNWAY_CACHE_DIR:-}" ] && ! is_rw_dir "${RUNWAY_CACHE_DIR}"; then RUNWAY_CACHE_DIR="$FALLBACK_CACHE_BASE"; export RUNWAY_CACHE_DIR; fi;
 ensure_cache_var() { k="$1"; sub="$2"; eval "cur=\${$k:-}"; [ -n "$cur" ] || return 0; if ! is_rw_dir "$cur"; then nv="$FALLBACK_CACHE_BASE/$sub"; mkdir -p "$nv" 2>/dev/null || true; eval "export $k=\"\$nv\""; fi; };
@@ -68,8 +69,8 @@ if [ -n "$TC_ACTIVE" ] && [ -d "$TC_ACTIVE" ]; then
   done;
 fi;
 if [ -n "${DOCKER_HOST:-}" ] && command -v docker >/dev/null 2>&1; then i=0; while [ "$i" -lt 240 ]; do if docker info >/dev/null 2>&1; then break; fi; i=$((i+1)); sleep 0.1 2>/dev/null || sleep 1; done; fi;
-if [ -n "${RUNWAY_HOST_WORK_DIR:-}" ] && [ -d "${RUNWAY_HOST_WORK_DIR}" ]; then rm -rf /home/runner/_work 2>/dev/null || true; ln -sfn "${RUNWAY_HOST_WORK_DIR}" /home/runner/_work; fi;
-if ! mkdir -p /home/runner/_work/_temp /home/runner/_work/_tool 2>/dev/null; then ls -ld /home/runner /home/runner/_work /home/runner/_work/_temp 2>&1 || true; fi;
+WORK_ROOT="${RUNWAY_HOST_WORK_DIR:-/home/runner/_work}";
+if ! mkdir -p "${WORK_ROOT}/_temp" "${WORK_ROOT}/_tool" 2>/dev/null; then ls -ld /home/runner "${WORK_ROOT}" "${WORK_ROOT}/_temp" 2>&1 || true; fi;
 if [ -n "${RUNWAY_GIT_OBJECTS_DIR:-}" ] && command -v git >/dev/null 2>&1; then mkdir -p "$RUNWAY_GIT_OBJECTS_DIR/objects/pack" "$RUNWAY_GIT_OBJECTS_DIR/objects/info" 2>/dev/null || true; case ":${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}:" in *":$RUNWAY_GIT_OBJECTS_DIR/objects:"*) ;; *) if [ -n "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}" ]; then GIT_ALTERNATE_OBJECT_DIRECTORIES="$RUNWAY_GIT_OBJECTS_DIR/objects:$GIT_ALTERNATE_OBJECT_DIRECTORIES"; else GIT_ALTERNATE_OBJECT_DIRECTORIES="$RUNWAY_GIT_OBJECTS_DIR/objects"; fi ;; esac; export GIT_ALTERNATE_OBJECT_DIRECTORIES; fi;
 if [ -n "${RUNWAY_REPO_CACHE_DIR:-}" ] && command -v git >/dev/null 2>&1; then mkdir -p "$RUNWAY_REPO_CACHE_DIR" 2>/dev/null || true; git config --global --add safe.directory "$RUNWAY_REPO_CACHE_DIR" 2>/dev/null || true; git config --global fetch.parallel 0 2>/dev/null || true; git config --global fetch.writeCommitGraph true 2>/dev/null || true; git config --global core.commitGraph true 2>/dev/null || true; git config --global core.untrackedCache true 2>/dev/null || true; git config --global core.fsmonitor false 2>/dev/null || true; git config --global gc.auto 0 2>/dev/null || true; git config --global feature.manyFiles true 2>/dev/null || true; git config --global protocol.version 2 2>/dev/null || true; if [ -d "$RUNWAY_REPO_CACHE_DIR/.git" ]; then find "$RUNWAY_REPO_CACHE_DIR/.git" -maxdepth 2 -name '*.lock' -delete 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all http.https://github.com/.extraheader 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all credential.helper 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all core.hooksPath 2>/dev/null || true; if [ -d "$RUNWAY_REPO_CACHE_DIR/.git/hooks" ]; then find "$RUNWAY_REPO_CACHE_DIR/.git/hooks" -type f ! -name '*.sample' -delete 2>/dev/null || true; fi; if ! git -C "$RUNWAY_REPO_CACHE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then rm -rf "$RUNWAY_REPO_CACHE_DIR"/* "$RUNWAY_REPO_CACHE_DIR"/.[!.]* "$RUNWAY_REPO_CACHE_DIR"/..?* 2>/dev/null || true; elif [ -n "${RUNWAY_GIT_OBJECTS_DIR:-}" ] && [ -d "$RUNWAY_REPO_CACHE_DIR/.git/objects/info" ]; then ALT_FILE="$RUNWAY_REPO_CACHE_DIR/.git/objects/info/alternates"; ALT_DIR="$RUNWAY_GIT_OBJECTS_DIR/objects"; if ! grep -Fxq "$ALT_DIR" "$ALT_FILE" 2>/dev/null; then printf '%s\n' "$ALT_DIR" >> "$ALT_FILE" 2>/dev/null || true; fi; fi; fi; elif [ -n "${RUNWAY_GIT_OBJECTS_DIR:-}" ] && command -v git >/dev/null 2>&1; then git config --global fetch.parallel 0 2>/dev/null || true; git config --global fetch.writeCommitGraph true 2>/dev/null || true; git config --global core.commitGraph true 2>/dev/null || true; git config --global core.untrackedCache true 2>/dev/null || true; git config --global core.fsmonitor false 2>/dev/null || true; git config --global gc.auto 0 2>/dev/null || true; git config --global feature.manyFiles true 2>/dev/null || true; git config --global protocol.version 2 2>/dev/null || true; fi;
 if [ -d /home/runner ]; then touch /home/runner/.env 2>/dev/null || true; for k in DOCKER_HOST RUNWAY_HOST_WORK_DIR RUNWAY_CACHE_DIR RUNWAY_REPO_CACHE_DIR RUNWAY_GIT_OBJECTS_DIR GIT_ALTERNATE_OBJECT_DIRECTORIES RUNNER_TOOL_CACHE AGENT_TOOLSDIRECTORY GOMODCACHE GOCACHE NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR PIP_CACHE_DIR CARGO_HOME RUSTUP_HOME CCACHE_DIR SCCACHE_DIR DOCKER_BUILDKIT COMPOSE_DOCKER_CLI_BUILD BUILDX_NO_DEFAULT_ATTESTATIONS MAKEFLAGS GOMAXPROCS CARGO_BUILD_JOBS; do eval "val=\${$k:-}"; if [ -n "$val" ]; then if [ -f /home/runner/.env ] && grep -q "^${k}=" /home/runner/.env 2>/dev/null; then grep -v "^${k}=" /home/runner/.env > /home/runner/.env.tmp 2>/dev/null && mv /home/runner/.env.tmp /home/runner/.env 2>/dev/null || true; fi; printf '%s=%s\n' "$k" "$val" >> /home/runner/.env 2>/dev/null || true; fi; done; fi;
@@ -444,7 +445,19 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 	}
 	var cacheScopeKey string
 	var cacheVolume string
+	shortID := strings.ReplaceAll(req.RunnerID.String(), "-", "")
+	if len(shortID) > 12 {
+		shortID = shortID[:12]
+	}
+	if shortID == "" {
+		shortID = "job"
+	}
+
 	if req.Pool.CacheEnabled && cacheScope != "none" && d.cache != nil {
+		forkToolFallback := "/home/runner/_work/_tool"
+		if hostDockerMode && hostWorkBase != "" {
+			forkToolFallback = filepath.Join(hostWorkBase, "work", shortID, "_tool")
+		}
 		cacheScopeKey = d.cache.ScopeKey(req.Pool.Slug, req.RepoFullName, cacheScope)
 		if cacheScopeKey != "" {
 			volCandidate := d.cache.BuildCacheVolumeName(cacheScopeKey)
@@ -457,7 +470,7 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 					d.cache.TrackVolumeHitMiss(cacheVolume, existed)
 					if req.IsForkPR {
 						binds = append(binds, buildHostDir+":/runway-cache:ro")
-						env = append(env, CacheEnvVarsWithToolCache("/runway-cache", "/home/runner/_work/_tool", buildProfile, vcpu)...)
+						env = append(env, CacheEnvVarsWithToolCache("/runway-cache", forkToolFallback, buildProfile, vcpu)...)
 					} else {
 						leaseKey, slotDir := d.cache.AcquireToolCacheSlot(cacheScopeKey)
 						pod.toolSlotLease = leaseKey
@@ -477,7 +490,7 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 					d.cache.TrackVolumeHitMiss(cacheVolume, existed)
 					if req.IsForkPR {
 						binds = append(binds, cacheVolume+":/runway-cache:ro")
-						env = append(env, CacheEnvVarsWithToolCache("/runway-cache", "/home/runner/_work/_tool", buildProfile, vcpu)...)
+						env = append(env, CacheEnvVarsWithToolCache("/runway-cache", forkToolFallback, buildProfile, vcpu)...)
 					} else {
 						d.ensureCacheVolumePermissions(ctx, image, cacheVolume)
 						leaseKey, slotDir := d.cache.AcquireToolCacheSlot(cacheScopeKey)
@@ -497,14 +510,6 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 			fmt.Sprintf("GOMAXPROCS=%d", vcpu),
 			fmt.Sprintf("CARGO_BUILD_JOBS=%d", vcpu),
 		)
-	}
-
-	shortID := strings.ReplaceAll(req.RunnerID.String(), "-", "")
-	if len(shortID) > 12 {
-		shortID = shortID[:12]
-	}
-	if shortID == "" {
-		shortID = "job"
 	}
 
 	var repoName string
@@ -631,6 +636,15 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 				workBindSrc = workHostDir
 				binds = append(binds, workHostDir+":"+workHostDir)
 				env = append(env, "RUNWAY_HOST_WORK_DIR="+workHostDir)
+				// Rewrite .runner workFolder directly instead of symlinking /home/runner/_work so
+				// Git's includeIf.gitdir: auth rules in actions/checkout match realpath(git_dir).
+				rewrittenJIT := rewriteJITConfigWorkFolder(req.EncodedJITConfig, workHostDir)
+				for i, entry := range env {
+					if strings.HasPrefix(entry, "ENCODED_JIT_CONFIG=") {
+						env[i] = "ENCODED_JIT_CONFIG=" + rewrittenJIT
+						break
+					}
+				}
 			}
 		}
 	} else if needIsolatedDinD || repoCacheBindSrc != "" {
@@ -997,6 +1011,53 @@ func (d *DockerProvisioner) inspectContainerSandboxKey(ctx context.Context, cont
 		return "", err
 	}
 	return strings.TrimSpace(inspect.NetworkSettings.SandboxKey), nil
+}
+
+// rewriteJITConfigWorkFolder updates only the workFolder field inside the .runner entry of
+// GitHub's base64-encoded JIT runner config while leaving credentials untouched.
+// On any parse error, the original encodedJIT is returned unchanged without logging secrets.
+func rewriteJITConfigWorkFolder(encodedJIT, workDir string) string {
+	if encodedJIT == "" || strings.TrimSpace(workDir) == "" {
+		return encodedJIT
+	}
+	rawOuter, err := base64.StdEncoding.DecodeString(encodedJIT)
+	if err != nil {
+		rawOuter, err = base64.RawStdEncoding.DecodeString(encodedJIT)
+		if err != nil {
+			return encodedJIT
+		}
+	}
+	var files map[string]string
+	if err := json.Unmarshal(rawOuter, &files); err != nil {
+		return encodedJIT
+	}
+	runnerB64, ok := files[".runner"]
+	if !ok || runnerB64 == "" {
+		return encodedJIT
+	}
+	rawRunner, err := base64.StdEncoding.DecodeString(runnerB64)
+	if err != nil {
+		rawRunner, err = base64.RawStdEncoding.DecodeString(runnerB64)
+		if err != nil {
+			return encodedJIT
+		}
+	}
+	rawRunner = bytes.TrimPrefix(rawRunner, []byte{0xEF, 0xBB, 0xBF})
+	var runnerCfg map[string]any
+	if err := json.Unmarshal(rawRunner, &runnerCfg); err != nil {
+		return encodedJIT
+	}
+	runnerCfg["workFolder"] = workDir
+	newRunner, err := json.Marshal(runnerCfg)
+	if err != nil {
+		return encodedJIT
+	}
+	files[".runner"] = base64.StdEncoding.EncodeToString(newRunner)
+	newOuter, err := json.Marshal(files)
+	if err != nil {
+		return encodedJIT
+	}
+	return base64.StdEncoding.EncodeToString(newOuter)
 }
 
 func repoWorkSubdir(repoFullName string) string {
