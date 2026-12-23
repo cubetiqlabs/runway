@@ -6,8 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
+	"sync"
 )
+
+var sharedAssetSwapMu sync.Mutex
 
 // SeedToolCacheFromShared zero-copy hardlinks completed @actions/tool-cache entries
 // (<tool>/<version>/<arch> with sibling <arch>.complete) from sharedToolDir into slotToolDir.
@@ -198,12 +200,17 @@ func stageHardlinkReplace(srcDir, dstParent, dstDir, dstComplete string, complet
 	}
 	_ = os.Chmod(dstParent, 0o777)
 
-	stageDir := fmt.Sprintf("%s.runway-tmp-%d-%d", dstDir, os.Getpid(), time.Now().UnixNano())
-	_ = os.RemoveAll(stageDir)
+	stageDir, err := os.MkdirTemp(dstParent, ".runway-tmp-*")
+	if err != nil {
+		return err
+	}
 	if err := hardlinkTree(srcDir, stageDir); err != nil {
 		_ = os.RemoveAll(stageDir)
 		return err
 	}
+
+	sharedAssetSwapMu.Lock()
+	defer sharedAssetSwapMu.Unlock()
 
 	// If another worker concurrently completed dstDir + dstComplete, discard our stage cleanly.
 	if dstComplete != "" {
@@ -215,19 +222,21 @@ func stageHardlinkReplace(srcDir, dstParent, dstDir, dstComplete string, complet
 		}
 	}
 
-	// Clean any incomplete existing destination directory before renaming stageDir into place.
-	if _, statErr := os.Lstat(dstDir); statErr == nil {
-		_ = os.RemoveAll(dstDir)
-	}
+	// Rename-first so an existing populated destination from another process isn't deleted blindly.
 	if err := os.Rename(stageDir, dstDir); err != nil {
-		_ = os.RemoveAll(stageDir)
-		// Another concurrent promoter may have won the rename race.
 		if dstComplete != "" {
 			if _, cErr := os.Stat(dstComplete); cErr == nil {
-				return os.ErrExist
+				if _, dErr := os.Stat(dstDir); dErr == nil {
+					_ = os.RemoveAll(stageDir)
+					return os.ErrExist
+				}
 			}
 		}
-		return err
+		_ = os.RemoveAll(dstDir)
+		if rErr := os.Rename(stageDir, dstDir); rErr != nil {
+			_ = os.RemoveAll(stageDir)
+			return rErr
+		}
 	}
 	if dstComplete != "" {
 		if err := writeFileAtomic(dstComplete, completeBytes, 0o644); err != nil {
