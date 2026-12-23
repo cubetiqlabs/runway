@@ -68,10 +68,11 @@ if [ -n "$TC_ACTIVE" ] && [ -d "$TC_ACTIVE" ]; then
   done;
 fi;
 if [ -n "${DOCKER_HOST:-}" ] && command -v docker >/dev/null 2>&1; then i=0; while [ "$i" -lt 240 ]; do if docker info >/dev/null 2>&1; then break; fi; i=$((i+1)); sleep 0.1 2>/dev/null || sleep 1; done; fi;
+if [ -n "${RUNWAY_HOST_WORK_DIR:-}" ] && [ -d "${RUNWAY_HOST_WORK_DIR}" ]; then rm -rf /home/runner/_work 2>/dev/null || true; ln -sfn "${RUNWAY_HOST_WORK_DIR}" /home/runner/_work; fi;
 if ! mkdir -p /home/runner/_work/_temp /home/runner/_work/_tool 2>/dev/null; then ls -ld /home/runner /home/runner/_work /home/runner/_work/_temp 2>&1 || true; fi;
 if [ -n "${RUNWAY_GIT_OBJECTS_DIR:-}" ] && command -v git >/dev/null 2>&1; then mkdir -p "$RUNWAY_GIT_OBJECTS_DIR/objects/pack" "$RUNWAY_GIT_OBJECTS_DIR/objects/info" 2>/dev/null || true; case ":${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}:" in *":$RUNWAY_GIT_OBJECTS_DIR/objects:"*) ;; *) if [ -n "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}" ]; then GIT_ALTERNATE_OBJECT_DIRECTORIES="$RUNWAY_GIT_OBJECTS_DIR/objects:$GIT_ALTERNATE_OBJECT_DIRECTORIES"; else GIT_ALTERNATE_OBJECT_DIRECTORIES="$RUNWAY_GIT_OBJECTS_DIR/objects"; fi ;; esac; export GIT_ALTERNATE_OBJECT_DIRECTORIES; fi;
 if [ -n "${RUNWAY_REPO_CACHE_DIR:-}" ] && command -v git >/dev/null 2>&1; then mkdir -p "$RUNWAY_REPO_CACHE_DIR" 2>/dev/null || true; git config --global --add safe.directory "$RUNWAY_REPO_CACHE_DIR" 2>/dev/null || true; git config --global fetch.parallel 0 2>/dev/null || true; git config --global fetch.writeCommitGraph true 2>/dev/null || true; git config --global core.commitGraph true 2>/dev/null || true; git config --global core.untrackedCache true 2>/dev/null || true; git config --global core.fsmonitor false 2>/dev/null || true; git config --global gc.auto 0 2>/dev/null || true; git config --global feature.manyFiles true 2>/dev/null || true; git config --global protocol.version 2 2>/dev/null || true; if [ -d "$RUNWAY_REPO_CACHE_DIR/.git" ]; then find "$RUNWAY_REPO_CACHE_DIR/.git" -maxdepth 2 -name '*.lock' -delete 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all http.https://github.com/.extraheader 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all credential.helper 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all core.hooksPath 2>/dev/null || true; if [ -d "$RUNWAY_REPO_CACHE_DIR/.git/hooks" ]; then find "$RUNWAY_REPO_CACHE_DIR/.git/hooks" -type f ! -name '*.sample' -delete 2>/dev/null || true; fi; if ! git -C "$RUNWAY_REPO_CACHE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then rm -rf "$RUNWAY_REPO_CACHE_DIR"/* "$RUNWAY_REPO_CACHE_DIR"/.[!.]* "$RUNWAY_REPO_CACHE_DIR"/..?* 2>/dev/null || true; elif [ -n "${RUNWAY_GIT_OBJECTS_DIR:-}" ] && [ -d "$RUNWAY_REPO_CACHE_DIR/.git/objects/info" ]; then ALT_FILE="$RUNWAY_REPO_CACHE_DIR/.git/objects/info/alternates"; ALT_DIR="$RUNWAY_GIT_OBJECTS_DIR/objects"; if ! grep -Fxq "$ALT_DIR" "$ALT_FILE" 2>/dev/null; then printf '%s\n' "$ALT_DIR" >> "$ALT_FILE" 2>/dev/null || true; fi; fi; fi; elif [ -n "${RUNWAY_GIT_OBJECTS_DIR:-}" ] && command -v git >/dev/null 2>&1; then git config --global fetch.parallel 0 2>/dev/null || true; git config --global fetch.writeCommitGraph true 2>/dev/null || true; git config --global core.commitGraph true 2>/dev/null || true; git config --global core.untrackedCache true 2>/dev/null || true; git config --global core.fsmonitor false 2>/dev/null || true; git config --global gc.auto 0 2>/dev/null || true; git config --global feature.manyFiles true 2>/dev/null || true; git config --global protocol.version 2 2>/dev/null || true; fi;
-if [ -d /home/runner ]; then touch /home/runner/.env 2>/dev/null || true; for k in DOCKER_HOST RUNWAY_CACHE_DIR RUNWAY_REPO_CACHE_DIR RUNWAY_GIT_OBJECTS_DIR GIT_ALTERNATE_OBJECT_DIRECTORIES RUNNER_TOOL_CACHE AGENT_TOOLSDIRECTORY GOMODCACHE GOCACHE NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR PIP_CACHE_DIR CARGO_HOME RUSTUP_HOME CCACHE_DIR SCCACHE_DIR DOCKER_BUILDKIT COMPOSE_DOCKER_CLI_BUILD BUILDX_NO_DEFAULT_ATTESTATIONS MAKEFLAGS GOMAXPROCS CARGO_BUILD_JOBS; do eval "val=\${$k:-}"; if [ -n "$val" ]; then if [ -f /home/runner/.env ] && grep -q "^${k}=" /home/runner/.env 2>/dev/null; then grep -v "^${k}=" /home/runner/.env > /home/runner/.env.tmp 2>/dev/null && mv /home/runner/.env.tmp /home/runner/.env 2>/dev/null || true; fi; printf '%s=%s\n' "$k" "$val" >> /home/runner/.env 2>/dev/null || true; fi; done; fi;
+if [ -d /home/runner ]; then touch /home/runner/.env 2>/dev/null || true; for k in DOCKER_HOST RUNWAY_HOST_WORK_DIR RUNWAY_CACHE_DIR RUNWAY_REPO_CACHE_DIR RUNWAY_GIT_OBJECTS_DIR GIT_ALTERNATE_OBJECT_DIRECTORIES RUNNER_TOOL_CACHE AGENT_TOOLSDIRECTORY GOMODCACHE GOCACHE NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR PIP_CACHE_DIR CARGO_HOME RUSTUP_HOME CCACHE_DIR SCCACHE_DIR DOCKER_BUILDKIT COMPOSE_DOCKER_CLI_BUILD BUILDX_NO_DEFAULT_ATTESTATIONS MAKEFLAGS GOMAXPROCS CARGO_BUILD_JOBS; do eval "val=\${$k:-}"; if [ -n "$val" ]; then if [ -f /home/runner/.env ] && grep -q "^${k}=" /home/runner/.env 2>/dev/null; then grep -v "^${k}=" /home/runner/.env > /home/runner/.env.tmp 2>/dev/null && mv /home/runner/.env.tmp /home/runner/.env 2>/dev/null || true; fi; printf '%s=%s\n' "$k" "$val" >> /home/runner/.env 2>/dev/null || true; fi; done; fi;
 if [ "${RUNWAY_DIND_PORT_PROXY:-}" = "1" ] && [ -x /usr/local/bin/runway-portfwd ]; then /usr/local/bin/runway-portfwd >/tmp/runway-portfwd.log 2>&1 & fi;
 if [ -x /home/runner/run.sh ]; then exec /home/runner/run.sh --jitconfig "$JIT"; elif [ -x ./run.sh ]; then exec ./run.sh --jitconfig "$JIT"; else exec run.sh --jitconfig "$JIT"; fi`
 
@@ -88,6 +89,7 @@ type DockerOptions struct {
 	CacheEnabled       bool
 	CacheMaxGB         int
 	CacheDir           string // Optional host filesystem directory (e.g. /mnt/data/runway-cache) for direct bind-mounted caches
+	WorkDir            string // Optional host working directory fallback (e.g. /var/lib/runway-agent) for host Docker mode path passthrough
 	CacheDiskHighWater int    // Disk usage percentage (0-98, default 80) triggering automatic LRU cache eviction
 	MaxDownloadMbps    int    // Optional host-level download rate cap (Mbps) combined with policy limits
 	MaxUploadMbps      int    // Optional host-level upload rate cap (Mbps) combined with policy limits
@@ -238,9 +240,13 @@ func (d *DockerProvisioner) resolveSandboxRuntime(info dockerHostInfo, poolMode 
 		mode = strings.TrimSpace(d.opts.SandboxRuntime)
 	}
 	lower := strings.ToLower(mode)
+	hostDockerMode := d.opts.MountDockerSocket && strings.TrimSpace(d.opts.RunnerDockerHost) == ""
 
 	switch lower {
 	case "", "auto":
+		if hostDockerMode {
+			return "", nil
+		}
 		if exact, ok := info.runtimes["runsc"]; ok {
 			return exact, nil
 		}
@@ -248,6 +254,10 @@ func (d *DockerProvisioner) resolveSandboxRuntime(info dockerHostInfo, poolMode 
 	case "runc", "none", "default":
 		return "", nil
 	case "gvisor", "runsc":
+		// gVisor blocks host Unix domain sockets (/var/run/docker.sock) and host networking by default.
+		if hostDockerMode {
+			return "", nil
+		}
 		if len(info.runtimes) > 0 {
 			if exact, ok := info.runtimes["runsc"]; ok {
 				return exact, nil
@@ -422,6 +432,11 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 	var pod dockerPodRef
 	var binds []string
 	hostCacheRoot := strings.TrimSpace(d.opts.CacheDir)
+	hostDockerMode := d.opts.MountDockerSocket && strings.TrimSpace(d.opts.RunnerDockerHost) == ""
+	hostWorkBase := hostCacheRoot
+	if hostWorkBase == "" {
+		hostWorkBase = strings.TrimSpace(d.opts.WorkDir)
+	}
 
 	cacheScope := strings.ToLower(strings.TrimSpace(req.Pool.CacheScope))
 	if cacheScope == "" {
@@ -502,47 +517,22 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 		if sub := repoWorkSubdir(req.RepoFullName); sub != "" {
 			repoName = sub
 			if repoKey := d.cache.RepoScopeKey(req.RepoFullName); repoKey != "" {
-				repoVolCandidate, slotIdx := d.cache.AcquireRepoCacheSlot(repoKey)
-				if hostCacheRoot != "" {
-					gitObjHostDir := filepath.Join(hostCacheRoot, "git-objects", repoKey+".git")
-					if prepErr := prepareHostDirForRunner(gitObjHostDir, []string{"objects/pack", "objects/info"}); prepErr == nil {
-						gitObjBindSrc = gitObjHostDir
-						gitObjMountDir = "/runway-git-objects/" + repoKey
-						env = append(env,
-							"RUNWAY_GIT_OBJECTS_DIR="+gitObjMountDir,
-							"GIT_ALTERNATE_OBJECT_DIRECTORIES="+gitObjMountDir+"/objects",
-						)
-					}
-					repoHostDir := filepath.Join(hostCacheRoot, "repos", repoKey, fmt.Sprintf("slot-%d", slotIdx))
-					_, statErr := os.Stat(repoHostDir)
-					existed := statErr == nil
-					if prepErr := prepareHostDirForRunner(repoHostDir, nil); prepErr == nil {
-						PrepareCachedGitDir(repoHostDir)
-						repoCacheVolume = repoVolCandidate
-						repoCacheBindSrc = repoHostDir
-						pod.repoSlotVol = repoVolCandidate
-						d.cache.TrackVolumeHitMiss(repoCacheVolume, existed)
-						repoWorkPath = "/home/runner/_work/" + repoName + "/" + repoName
-						env = append(env, "RUNWAY_REPO_CACHE_DIR="+repoWorkPath)
+				if hostDockerMode && hostWorkBase != "" {
+					// Keep /home/runner/_work as a single host-matching path so `docker run -v $PWD:/src`
+					// and `docker compose up` resolve accurately on the host daemon, while still sharing
+					// immutable Git objects across jobs.
+					if hostCacheRoot != "" {
+						gitObjHostDir := filepath.Join(hostCacheRoot, "git-objects", repoKey+".git")
+						if prepErr := prepareHostDirForRunner(gitObjHostDir, []string{"objects/pack", "objects/info"}); prepErr == nil {
+							gitObjBindSrc = gitObjHostDir
+							gitObjMountDir = "/runway-git-objects/" + repoKey
+							pod.repoSlotVol = "gitobj:" + repoKey
+							env = append(env,
+								"RUNWAY_GIT_OBJECTS_DIR="+gitObjMountDir,
+								"GIT_ALTERNATE_OBJECT_DIRECTORIES="+gitObjMountDir+"/objects",
+							)
+						}
 					} else {
-						d.cache.ReleaseRepoCacheSlot(repoVolCandidate)
-					}
-				} else {
-					existed := d.volumeExists(ctx, repoVolCandidate)
-					if createdRepoVol, repoVolErr := d.createVolume(ctx, repoVolCandidate, map[string]string{
-						"runway.managed":   "true",
-						"runway.cache":     "repo",
-						"runway.repo":      req.RepoFullName,
-						"runway.cache_key": repoKey,
-					}); repoVolErr == nil && createdRepoVol != "" {
-						repoCacheVolume = createdRepoVol
-						repoCacheBindSrc = createdRepoVol
-						pod.repoSlotVol = repoVolCandidate
-						d.cache.TrackVolumeHitMiss(repoCacheVolume, existed)
-						d.ensureRepoVolumePermissions(ctx, image, repoCacheVolume)
-						repoWorkPath = "/home/runner/_work/" + repoName + "/" + repoName
-						env = append(env, "RUNWAY_REPO_CACHE_DIR="+repoWorkPath)
-
 						gitObjVolName := d.cache.GitObjectsVolumeName(repoKey)
 						if createdGitObjVol, gErr := d.createVolume(ctx, gitObjVolName, map[string]string{
 							"runway.managed":   "true",
@@ -559,8 +549,68 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 								"GIT_ALTERNATE_OBJECT_DIRECTORIES="+gitObjMountDir+"/objects",
 							)
 						}
+					}
+				} else {
+					repoVolCandidate, slotIdx := d.cache.AcquireRepoCacheSlot(repoKey)
+					if hostCacheRoot != "" {
+						gitObjHostDir := filepath.Join(hostCacheRoot, "git-objects", repoKey+".git")
+						if prepErr := prepareHostDirForRunner(gitObjHostDir, []string{"objects/pack", "objects/info"}); prepErr == nil {
+							gitObjBindSrc = gitObjHostDir
+							gitObjMountDir = "/runway-git-objects/" + repoKey
+							env = append(env,
+								"RUNWAY_GIT_OBJECTS_DIR="+gitObjMountDir,
+								"GIT_ALTERNATE_OBJECT_DIRECTORIES="+gitObjMountDir+"/objects",
+							)
+						}
+						repoHostDir := filepath.Join(hostCacheRoot, "repos", repoKey, fmt.Sprintf("slot-%d", slotIdx))
+						_, statErr := os.Stat(repoHostDir)
+						existed := statErr == nil
+						if prepErr := prepareHostDirForRunner(repoHostDir, nil); prepErr == nil {
+							PrepareCachedGitDir(repoHostDir)
+							repoCacheVolume = repoVolCandidate
+							repoCacheBindSrc = repoHostDir
+							pod.repoSlotVol = repoVolCandidate
+							d.cache.TrackVolumeHitMiss(repoCacheVolume, existed)
+							repoWorkPath = "/home/runner/_work/" + repoName + "/" + repoName
+							env = append(env, "RUNWAY_REPO_CACHE_DIR="+repoWorkPath)
+						} else {
+							d.cache.ReleaseRepoCacheSlot(repoVolCandidate)
+						}
 					} else {
-						d.cache.ReleaseRepoCacheSlot(repoVolCandidate)
+						existed := d.volumeExists(ctx, repoVolCandidate)
+						if createdRepoVol, repoVolErr := d.createVolume(ctx, repoVolCandidate, map[string]string{
+							"runway.managed":   "true",
+							"runway.cache":     "repo",
+							"runway.repo":      req.RepoFullName,
+							"runway.cache_key": repoKey,
+						}); repoVolErr == nil && createdRepoVol != "" {
+							repoCacheVolume = createdRepoVol
+							repoCacheBindSrc = createdRepoVol
+							pod.repoSlotVol = repoVolCandidate
+							d.cache.TrackVolumeHitMiss(repoCacheVolume, existed)
+							d.ensureRepoVolumePermissions(ctx, image, repoCacheVolume)
+							repoWorkPath = "/home/runner/_work/" + repoName + "/" + repoName
+							env = append(env, "RUNWAY_REPO_CACHE_DIR="+repoWorkPath)
+
+							gitObjVolName := d.cache.GitObjectsVolumeName(repoKey)
+							if createdGitObjVol, gErr := d.createVolume(ctx, gitObjVolName, map[string]string{
+								"runway.managed":   "true",
+								"runway.cache":     "gitobj",
+								"runway.repo":      req.RepoFullName,
+								"runway.cache_key": repoKey,
+							}); gErr == nil && createdGitObjVol != "" {
+								d.cache.TouchVolume(createdGitObjVol)
+								d.ensureGitObjVolumePermissions(ctx, image, createdGitObjVol)
+								gitObjBindSrc = createdGitObjVol
+								gitObjMountDir = "/runway-git-objects/" + repoKey
+								env = append(env,
+									"RUNWAY_GIT_OBJECTS_DIR="+gitObjMountDir,
+									"GIT_ALTERNATE_OBJECT_DIRECTORIES="+gitObjMountDir+"/objects",
+								)
+							}
+						} else {
+							d.cache.ReleaseRepoCacheSlot(repoVolCandidate)
+						}
 					}
 				}
 			}
@@ -573,7 +623,17 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 		initRepoName = repoName
 	}
 	var workBindSrc string
-	if needIsolatedDinD || repoCacheBindSrc != "" {
+	if hostDockerMode && hostWorkBase != "" {
+		workHostDir := filepath.Join(hostWorkBase, "work", shortID)
+		if mkErr := os.MkdirAll(workHostDir, 0o777); mkErr == nil {
+			if prepErr := prepareLocalWorkMountpoint(workHostDir, initRepoName); prepErr == nil {
+				pod.volumeName = "host-work-" + shortID
+				workBindSrc = workHostDir
+				binds = append(binds, workHostDir+":"+workHostDir)
+				env = append(env, "RUNWAY_HOST_WORK_DIR="+workHostDir)
+			}
+		}
+	} else if needIsolatedDinD || repoCacheBindSrc != "" {
 		if hostCacheRoot != "" {
 			workHostDir := filepath.Join(hostCacheRoot, "work", shortID)
 			if mkErr := os.MkdirAll(workHostDir, 0o777); mkErr == nil {
@@ -712,18 +772,28 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 		if runnerDockerHost := strings.TrimSpace(d.opts.RunnerDockerHost); runnerDockerHost != "" {
 			env = append(env, "DOCKER_HOST="+runnerDockerHost)
 		} else if d.opts.MountDockerSocket {
+			sockPath := strings.TrimPrefix(strings.TrimSpace(d.dockerHost), "unix://")
+			if sockPath == "" || strings.HasPrefix(sockPath, "http://") || strings.HasPrefix(sockPath, "https://") || strings.HasPrefix(sockPath, "tcp://") {
+				sockPath = "/var/run/docker.sock"
+			}
 			env = append(env, "DOCKER_HOST=unix:///var/run/docker.sock")
-			binds = append(binds, "/var/run/docker.sock:/var/run/docker.sock")
-			if gid := strings.TrimSpace(d.opts.RunnerDockerGID); gid != "" {
+			binds = append(binds, sockPath+":/var/run/docker.sock")
+			gid := strings.TrimSpace(d.opts.RunnerDockerGID)
+			if gid == "" {
+				gid = detectUnixSocketGID(sockPath)
+			}
+			if gid != "" {
 				hostConfig["GroupAdd"] = []string{gid}
 			}
 		}
 		if netName := strings.TrimSpace(d.opts.RunnerNetwork); netName != "" {
 			hostConfig["NetworkMode"] = netName
+		} else if hostDockerMode {
+			hostConfig["NetworkMode"] = "host"
 		} else if isGVisor {
 			hostConfig["NetworkMode"] = "bridge"
 		}
-		if len(dnsServers) > 0 {
+		if len(dnsServers) > 0 && hostConfig["NetworkMode"] != "host" {
 			hostConfig["Dns"] = dnsServers
 		}
 	}
@@ -1627,8 +1697,26 @@ func (d *DockerProvisioner) ensureGitObjVolumePermissions(ctx context.Context, i
 func (d *DockerProvisioner) Terminate(ctx context.Context, providerRef string) error {
 	pod := parseProviderRef(providerRef)
 	hostCacheRoot := strings.TrimSpace(d.opts.CacheDir)
+	hostWorkBase := hostCacheRoot
+	if hostWorkBase == "" {
+		hostWorkBase = strings.TrimSpace(d.opts.WorkDir)
+	}
+	isGitObjOnly := strings.HasPrefix(pod.repoSlotVol, "gitobj:")
 	if hostCacheRoot != "" {
-		if pod.repoSlotVol != "" {
+		if isGitObjOnly && hostWorkBase != "" && strings.HasPrefix(pod.volumeName, "host-work-") {
+			repoKey := strings.TrimPrefix(pod.repoSlotVol, "gitobj:")
+			workID := strings.TrimPrefix(pod.volumeName, "host-work-")
+			if repoKey != "" && workID != "" && !strings.Contains(workID, "/") && !strings.Contains(workID, "..") {
+				workHostDir := filepath.Join(hostWorkBase, "work", workID)
+				gitObjHostDir := filepath.Join(hostCacheRoot, "git-objects", repoKey+".git")
+				if matches, err := filepath.Glob(filepath.Join(workHostDir, "*", "*")); err == nil {
+					for _, dir := range matches {
+						SyncRepoPacksToSharedStore(dir, gitObjHostDir)
+					}
+				}
+				TouchHostMarker(gitObjHostDir)
+			}
+		} else if pod.repoSlotVol != "" {
 			if repoKey, slotIdx, ok := parseSlotVolName(pod.repoSlotVol, "runway-repo-"); ok {
 				repoHostDir := filepath.Join(hostCacheRoot, "repos", repoKey, fmt.Sprintf("slot-%d", slotIdx))
 				gitObjHostDir := filepath.Join(hostCacheRoot, "git-objects", repoKey+".git")
@@ -1646,7 +1734,7 @@ func (d *DockerProvisioner) Terminate(ctx context.Context, providerRef string) e
 	if pod.dindSlotVol != "" && d.cache != nil {
 		d.cache.ReleaseDinDCacheSlot(pod.dindSlotVol)
 	}
-	if pod.repoSlotVol != "" && d.cache != nil {
+	if pod.repoSlotVol != "" && !isGitObjOnly && d.cache != nil {
 		d.cache.ReleaseRepoCacheSlot(pod.repoSlotVol)
 	}
 	if pod.toolSlotLease != "" && d.cache != nil {
@@ -1669,10 +1757,10 @@ func (d *DockerProvisioner) Terminate(ctx context.Context, providerRef string) e
 		}
 	}
 	if pod.volumeName != "" {
-		if hostCacheRoot != "" && strings.HasPrefix(pod.volumeName, "host-work-") {
+		if hostWorkBase != "" && strings.HasPrefix(pod.volumeName, "host-work-") {
 			workID := strings.TrimPrefix(pod.volumeName, "host-work-")
 			if workID != "" && !strings.Contains(workID, "/") && !strings.Contains(workID, "..") {
-				if err := os.RemoveAll(filepath.Join(hostCacheRoot, "work", workID)); err != nil {
+				if err := os.RemoveAll(filepath.Join(hostWorkBase, "work", workID)); err != nil {
 					errs = append(errs, err)
 				}
 			}

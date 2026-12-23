@@ -355,6 +355,9 @@ func TestDockerProvisionerDinDAndHostSocketModes(t *testing.T) {
 	if len(captured.HostConfig.GroupAdd) != 1 || captured.HostConfig.GroupAdd[0] != "999" {
 		t.Fatalf("expected GroupAdd [999], got %+v", captured.HostConfig.GroupAdd)
 	}
+	if captured.HostConfig.NetworkMode != "host" {
+		t.Fatalf("expected NetworkMode=host in host docker mode, got %q", captured.HostConfig.NetworkMode)
+	}
 }
 
 func containsString(items []string, want string) bool {
@@ -1785,7 +1788,7 @@ func TestDockerProvisionerEnforceCacheBudgetLRU(t *testing.T) {
 	// Remaining total after staleWork eviction is 8 MB; MaxBytes=7 MB -> target 5.6 MB -> must evict ~2.4 MB (both unleased DinD slots = 4 MB, keeping repoSlot and leased slot-0).
 	rep, err := prov.EnforceCacheBudget(context.Background(), CacheBudgetOptions{
 		MaxBytes:         7 * 1024 * 1024,
-		DiskHighWaterPct: 99,
+		DiskHighWaterPct: 101,
 	})
 	if err != nil {
 		t.Fatalf("EnforceCacheBudget failed: %v", err)
@@ -1807,5 +1810,129 @@ func TestDockerProvisionerEnforceCacheBudgetLRU(t *testing.T) {
 	}
 	if _, err := os.Stat(repoSlot); err != nil {
 		t.Fatalf("expected repo slot preserved once DinD eviction satisfied budget: %v", err)
+	}
+}
+
+func TestDockerProvisionerHostDockerModeGVisorFallbackAndHostWorkPath(t *testing.T) {
+	cacheDir := t.TempDir()
+	var captured map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"NCPU":     8,
+				"MemTotal": int64(16) * 1024 * 1024 * 1024,
+				"Runtimes": map[string]any{"runc": map[string]any{}, "runsc": map[string]any{}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
+			_ = json.NewDecoder(r.Body).Decode(&captured)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"Id":"cid-host-1"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Fatalf("unexpected docker request: %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer ts.Close()
+
+	prov := NewDockerProvisionerWithOptions(ts.URL, DockerOptions{
+		MountDockerSocket: true,
+		SandboxRuntime:    "gvisor",
+		CacheEnabled:      true,
+		CacheDir:          cacheDir,
+		RunnerDNS:         []string{"1.1.1.1"},
+	})
+	res, err := prov.Provision(context.Background(), ProvisionRequest{
+		RunnerID:         uuid.New(),
+		RunnerName:       "runner-host-mode",
+		EncodedJITConfig: "jit",
+		RepoFullName:     "cubetiqlabs/myrepo",
+		Pool: domain.RunnerPool{
+			Slug:             "ultra-8",
+			VCPU:             4,
+			MemoryMB:         4096,
+			BuildProfile:     "ultra",
+			CacheEnabled:     true,
+			CacheScope:       "repo",
+			RepoCacheEnabled: true,
+			SandboxMode:      "gvisor",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Provision host docker mode failed: %v", err)
+	}
+
+	hc := captured["HostConfig"].(map[string]any)
+	if rt, ok := hc["Runtime"]; ok && rt != "" {
+		t.Fatalf("expected Runtime omitted/runc fallback in host Docker mode (got %v)", rt)
+	}
+	if hc["NetworkMode"] != "host" {
+		t.Fatalf("expected NetworkMode=host, got %v", hc["NetworkMode"])
+	}
+	if _, hasDNS := hc["Dns"]; hasDNS {
+		t.Fatalf("expected Dns omitted when NetworkMode=host, got %v", hc["Dns"])
+	}
+
+	var hasSockBind, hasSamePathWorkBind, hasGitObjBind bool
+	var workHostDir, gitObjHostDir string
+	for _, rawBind := range hc["Binds"].([]any) {
+		src, dst, _ := strings.Cut(rawBind.(string), ":")
+		switch {
+		case dst == "/var/run/docker.sock":
+			hasSockBind = true
+		case src == dst && strings.HasPrefix(src, filepath.Join(cacheDir, "work")):
+			hasSamePathWorkBind = true
+			workHostDir = src
+		case strings.HasPrefix(dst, "/runway-git-objects/"):
+			hasGitObjBind = true
+			gitObjHostDir = src
+		}
+	}
+	if !hasSockBind || !hasSamePathWorkBind || !hasGitObjBind {
+		t.Fatalf("unexpected binds in host docker mode (sock=%v sameWork=%v gitObj=%v): %v", hasSockBind, hasSamePathWorkBind, hasGitObjBind, hc["Binds"])
+	}
+
+	var envList []string
+	for _, e := range captured["Env"].([]any) {
+		envList = append(envList, e.(string))
+	}
+	if !containsString(envList, "DOCKER_HOST=unix:///var/run/docker.sock") {
+		t.Fatalf("expected DOCKER_HOST=unix:///var/run/docker.sock, got %v", envList)
+	}
+	if !containsString(envList, "RUNWAY_HOST_WORK_DIR="+workHostDir) {
+		t.Fatalf("expected RUNWAY_HOST_WORK_DIR=%s, got %v", workHostDir, envList)
+	}
+	var hasAlt bool
+	for _, e := range envList {
+		if strings.HasPrefix(e, "GIT_ALTERNATE_OBJECT_DIRECTORIES=/runway-git-objects/") {
+			hasAlt = true
+		}
+	}
+	if !hasAlt {
+		t.Fatalf("expected GIT_ALTERNATE_OBJECT_DIRECTORIES in env, got %v", envList)
+	}
+
+	// Simulate checkout writing a pack/idx into <workHostDir>/myrepo/myrepo/.git/objects/pack and verify sync on Terminate.
+	packDir := filepath.Join(workHostDir, "myrepo", "myrepo", ".git", "objects", "pack")
+	if err := os.MkdirAll(packDir, 0o755); err != nil {
+		t.Fatalf("mkdir packDir: %v", err)
+	}
+	srcPack := filepath.Join(packDir, "pack-host123.pack")
+	if err := os.WriteFile(srcPack, []byte("packdata"), 0o644); err != nil {
+		t.Fatalf("write pack: %v", err)
+	}
+	if err := prov.Terminate(context.Background(), res.ProviderRef); err != nil {
+		t.Fatalf("Terminate failed: %v", err)
+	}
+	dstPack := filepath.Join(gitObjHostDir, "objects", "pack", "pack-host123.pack")
+	if _, err := os.Stat(dstPack); err != nil {
+		t.Fatalf("expected pack synced into shared git object store %s: %v", dstPack, err)
+	}
+	if _, err := os.Stat(workHostDir); !os.IsNotExist(err) {
+		t.Fatalf("expected ephemeral host work dir %s removed on Terminate, err=%v", workHostDir, err)
 	}
 }

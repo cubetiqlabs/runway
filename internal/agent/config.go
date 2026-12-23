@@ -375,6 +375,12 @@ func ResolveDockerOptions(cfg Config) orchestrator.DockerOptions {
 	if sandboxRT == "" {
 		sandboxRT = "auto"
 	}
+	if mountSock && strings.TrimSpace(cfg.RunnerDockerHost) == "" {
+		switch strings.ToLower(sandboxRT) {
+		case "auto", "gvisor", "runsc":
+			sandboxRT = "runc"
+		}
+	}
 	dindImg := strings.TrimSpace(cfg.DinDImage)
 	if dindImg == "" {
 		dindImg = "docker:dind"
@@ -391,6 +397,7 @@ func ResolveDockerOptions(cfg Config) orchestrator.DockerOptions {
 		CacheEnabled:       cfg.CacheEnabled,
 		CacheMaxGB:         cfg.CacheMaxGB,
 		CacheDir:           cfg.CacheDir,
+		WorkDir:            cfg.WorkDir,
 		CacheDiskHighWater: cfg.CacheDiskHighWater,
 		MaxDownloadMbps:    cfg.MaxDownloadMbps,
 		MaxUploadMbps:      cfg.MaxUploadMbps,
