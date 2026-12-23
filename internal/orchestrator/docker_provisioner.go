@@ -721,9 +721,10 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 			sidecarHostConfig["Binds"] = sidecarBinds
 		}
 
-		sidecarCmd := []string{"--host=tcp://127.0.0.1:2375", "--tls=false"}
+		// Listen on both the Unix socket (for sibling containers mounted with /var/run/docker.sock)
+		// and 0.0.0.0:2375 (so inner containers inheriting DOCKER_HOST=tcp://<dindIP>:2375 can connect).
+		sidecarCmd := []string{"--host=unix:///var/run/docker.sock", "--host=tcp://0.0.0.0:2375", "--tls=false"}
 		if isGVisor {
-			sidecarCmd[0] = "--host=tcp://0.0.0.0:2375"
 			// Default bridge avoids Docker's embedded 127.0.0.11 DNS iptables DNAT, which gVisor cannot route.
 			sidecarHostConfig["NetworkMode"] = "bridge"
 		}
@@ -766,7 +767,11 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 			)
 		} else {
 			hostConfig["NetworkMode"] = "container:" + sidecarID
-			env = append(env, "DOCKER_HOST=tcp://127.0.0.1:2375")
+			if dindIP, ipErr := d.inspectContainerIP(ctx, sidecarID, "bridge"); ipErr == nil && strings.TrimSpace(dindIP) != "" {
+				env = append(env, "DOCKER_HOST=tcp://"+strings.TrimSpace(dindIP)+":2375")
+			} else {
+				env = append(env, "DOCKER_HOST=tcp://127.0.0.1:2375")
+			}
 		}
 	} else {
 		if runnerDockerHost := strings.TrimSpace(d.opts.RunnerDockerHost); runnerDockerHost != "" {

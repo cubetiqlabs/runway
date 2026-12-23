@@ -428,7 +428,15 @@ func TestDockerProvisionerIsolatedDinDRuncPod(t *testing.T) {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/wait"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"StatusCode": 0})
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"State": map[string]any{"Running": true}})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"State": map[string]any{"Running": true},
+				"NetworkSettings": map[string]any{
+					"IPAddress": "172.17.0.8",
+					"Networks": map[string]any{
+						"bridge": map[string]any{"IPAddress": "172.17.0.8"},
+					},
+				},
+			})
 		case r.Method == http.MethodDelete:
 			deletes = append(deletes, r.URL.Path)
 			w.WriteHeader(http.StatusNoContent)
@@ -474,8 +482,8 @@ func TestDockerProvisionerIsolatedDinDRuncPod(t *testing.T) {
 	for _, e := range runnerReq["Env"].([]any) {
 		envList = append(envList, e.(string))
 	}
-	if !containsString(envList, "DOCKER_HOST=tcp://127.0.0.1:2375") {
-		t.Fatalf("expected DOCKER_HOST=tcp://127.0.0.1:2375, got %v", envList)
+	if !containsString(envList, "DOCKER_HOST=tcp://172.17.0.8:2375") {
+		t.Fatalf("expected DOCKER_HOST=tcp://172.17.0.8:2375 (routable from sibling containers), got %v", envList)
 	}
 
 	var sidecarReq map[string]any
@@ -509,8 +517,8 @@ func TestDockerProvisionerIsolatedDinDRuncPod(t *testing.T) {
 		t.Fatalf("sidecar init script must not run recursive chown -R on /home/runner/_work: %q", initScript)
 	}
 	cmdRaw, _ := sidecarReq["Cmd"].([]any)
-	if len(cmdRaw) < 2 || cmdRaw[0] != "--host=tcp://127.0.0.1:2375" || cmdRaw[1] != "--tls=false" {
-		t.Fatalf("expected sidecar Cmd preserved, got %v", cmdRaw)
+	if len(cmdRaw) < 3 || cmdRaw[0] != "--host=unix:///var/run/docker.sock" || cmdRaw[1] != "--host=tcp://0.0.0.0:2375" || cmdRaw[2] != "--tls=false" {
+		t.Fatalf("expected sidecar Cmd exposing unix socket and 0.0.0.0:2375, got %v", cmdRaw)
 	}
 
 	healthy, err := prov.Healthy(context.Background(), res.ProviderRef)
@@ -568,6 +576,15 @@ func TestDockerProvisionerIsolatedDinDGVisorSandbox(t *testing.T) {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/wait"):
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"StatusCode":0}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"NetworkSettings": map[string]any{
+					"IPAddress": "172.17.0.10",
+					"Networks": map[string]any{
+						"bridge": map[string]any{"IPAddress": "172.17.0.10"},
+					},
+				},
+			})
 		case r.Method == http.MethodDelete:
 			deletes = append(deletes, r.URL.Path)
 			w.WriteHeader(http.StatusNoContent)
@@ -616,6 +633,19 @@ func TestDockerProvisionerIsolatedDinDGVisorSandbox(t *testing.T) {
 	}
 	if !containsString(envList, "DOCKER_HOST=tcp://172.17.0.9:2375") || !containsString(envList, "RUNWAY_DIND_PORT_PROXY=1") {
 		t.Fatalf("expected DOCKER_HOST=tcp://172.17.0.9:2375 and RUNWAY_DIND_PORT_PROXY=1, got %v", envList)
+	}
+	var gvisorSidecar map[string]any
+	for name, body := range creates {
+		if strings.HasPrefix(name, "runway-dind-") {
+			gvisorSidecar = body
+			break
+		}
+	}
+	if gvisorSidecar != nil {
+		cmdRaw, _ := gvisorSidecar["Cmd"].([]any)
+		if len(cmdRaw) < 3 || cmdRaw[0] != "--host=unix:///var/run/docker.sock" || cmdRaw[1] != "--host=tcp://0.0.0.0:2375" || cmdRaw[2] != "--tls=false" {
+			t.Fatalf("expected gVisor sidecar Cmd exposing unix socket and 0.0.0.0:2375, got %v", cmdRaw)
+		}
 	}
 
 	if err := prov.Terminate(context.Background(), res.ProviderRef); err != nil {
@@ -712,6 +742,15 @@ func TestDockerProvisionerUltraBuildCacheAndForkRO(t *testing.T) {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/wait"):
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"StatusCode":0}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"NetworkSettings": map[string]any{
+					"IPAddress": "172.17.0.10",
+					"Networks": map[string]any{
+						"bridge": map[string]any{"IPAddress": "172.17.0.10"},
+					},
+				},
+			})
 		case r.Method == http.MethodDelete:
 			deletedPaths = append(deletedPaths, r.URL.Path)
 			w.WriteHeader(http.StatusNoContent)
@@ -1393,7 +1432,15 @@ func TestDockerProvisionerWorkVolumePermissions(t *testing.T) {
 			events = append(events, "wait:"+id)
 			_ = json.NewEncoder(w).Encode(map[string]any{"StatusCode": 0})
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"State": map[string]any{"Running": true}})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"State": map[string]any{"Running": true},
+				"NetworkSettings": map[string]any{
+					"IPAddress": "172.17.0.8",
+					"Networks": map[string]any{
+						"bridge": map[string]any{"IPAddress": "172.17.0.8"},
+					},
+				},
+			})
 		case r.Method == http.MethodDelete:
 			w.WriteHeader(http.StatusNoContent)
 		default:
@@ -1575,6 +1622,15 @@ func TestDockerProvisionerHostCacheAndSharedGitObjects(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"Id": "id-" + name})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
 			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"NetworkSettings": map[string]any{
+					"IPAddress": "172.17.0.12",
+					"Networks": map[string]any{
+						"bridge": map[string]any{"IPAddress": "172.17.0.12"},
+					},
+				},
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/system/df":
 			_ = json.NewEncoder(w).Encode(map[string]any{"Images": []any{}, "Volumes": []any{}, "Containers": []any{}, "BuildCache": []any{}})
 		case r.Method == http.MethodGet && r.URL.Path == "/volumes":
