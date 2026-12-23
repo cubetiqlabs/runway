@@ -46,6 +46,7 @@ ensure_cache_var CARGO_HOME cargo;
 if [ -n "${CARGO_HOME:-}" ] && is_rw_exec_dir "${CARGO_HOME}/bin"; then case ":$PATH:" in *":${CARGO_HOME}/bin:"*) ;; *) PATH="${CARGO_HOME}/bin:$PATH" ;; esac; export PATH; fi;
 if [ -d /home/runner/.cargo/bin ]; then case ":$PATH:" in *":/home/runner/.cargo/bin:"*) ;; *) PATH="$PATH:/home/runner/.cargo/bin" ;; esac; export PATH; fi;
 if [ -z "${RUSTUP_HOME:-}" ] && [ -d /home/runner/.rustup ]; then RUSTUP_HOME=/home/runner/.rustup; export RUSTUP_HOME; fi;
+if [ -n "${RUNWAY_SHARED_RUSTUP_DIR:-}" ] && is_rw_exec_dir "${RUNWAY_SHARED_RUSTUP_DIR}"; then mkdir -p "${RUNWAY_SHARED_RUSTUP_DIR}/toolchains" "${RUNWAY_SHARED_RUSTUP_DIR}/tmp" "${RUNWAY_SHARED_RUSTUP_DIR}/downloads" "${RUNWAY_SHARED_RUSTUP_DIR}/update-hashes" 2>/dev/null || true; if [ ! -f "${RUNWAY_SHARED_RUSTUP_DIR}/settings.toml" ] && [ -f /home/runner/.rustup/settings.toml ]; then cp /home/runner/.rustup/settings.toml "${RUNWAY_SHARED_RUSTUP_DIR}/settings.toml" 2>/dev/null || true; fi; if [ -d /home/runner/.rustup/toolchains ]; then for tc in /home/runner/.rustup/toolchains/*; do [ -d "$tc" ] || continue; tname="${tc##*/}"; [ -e "${RUNWAY_SHARED_RUSTUP_DIR}/toolchains/${tname}" ] || ln -s "$tc" "${RUNWAY_SHARED_RUSTUP_DIR}/toolchains/${tname}" 2>/dev/null || true; done; fi; RUSTUP_HOME="${RUNWAY_SHARED_RUSTUP_DIR}"; export RUSTUP_HOME; fi;
 ensure_cache_var CCACHE_DIR ccache;
 ensure_cache_var SCCACHE_DIR sccache;
 if [ -n "${RUNNER_TOOL_CACHE:-}" ]; then
@@ -73,7 +74,7 @@ WORK_ROOT="${RUNWAY_HOST_WORK_DIR:-/home/runner/_work}";
 if ! mkdir -p "${WORK_ROOT}/_temp" "${WORK_ROOT}/_tool" 2>/dev/null; then ls -ld /home/runner "${WORK_ROOT}" "${WORK_ROOT}/_temp" 2>&1 || true; fi;
 if [ -n "${RUNWAY_GIT_OBJECTS_DIR:-}" ] && command -v git >/dev/null 2>&1; then mkdir -p "$RUNWAY_GIT_OBJECTS_DIR/objects/pack" "$RUNWAY_GIT_OBJECTS_DIR/objects/info" 2>/dev/null || true; case ":${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}:" in *":$RUNWAY_GIT_OBJECTS_DIR/objects:"*) ;; *) if [ -n "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}" ]; then GIT_ALTERNATE_OBJECT_DIRECTORIES="$RUNWAY_GIT_OBJECTS_DIR/objects:$GIT_ALTERNATE_OBJECT_DIRECTORIES"; else GIT_ALTERNATE_OBJECT_DIRECTORIES="$RUNWAY_GIT_OBJECTS_DIR/objects"; fi ;; esac; export GIT_ALTERNATE_OBJECT_DIRECTORIES; fi;
 if [ -n "${RUNWAY_REPO_CACHE_DIR:-}" ] && command -v git >/dev/null 2>&1; then mkdir -p "$RUNWAY_REPO_CACHE_DIR" 2>/dev/null || true; git config --global --add safe.directory "$RUNWAY_REPO_CACHE_DIR" 2>/dev/null || true; git config --global fetch.parallel 0 2>/dev/null || true; git config --global fetch.writeCommitGraph true 2>/dev/null || true; git config --global core.commitGraph true 2>/dev/null || true; git config --global core.untrackedCache true 2>/dev/null || true; git config --global core.fsmonitor false 2>/dev/null || true; git config --global gc.auto 0 2>/dev/null || true; git config --global feature.manyFiles true 2>/dev/null || true; git config --global protocol.version 2 2>/dev/null || true; if [ -d "$RUNWAY_REPO_CACHE_DIR/.git" ]; then find "$RUNWAY_REPO_CACHE_DIR/.git" -maxdepth 2 -name '*.lock' -delete 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all http.https://github.com/.extraheader 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all credential.helper 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all core.hooksPath 2>/dev/null || true; if [ -d "$RUNWAY_REPO_CACHE_DIR/.git/hooks" ]; then find "$RUNWAY_REPO_CACHE_DIR/.git/hooks" -type f ! -name '*.sample' -delete 2>/dev/null || true; fi; if ! git -C "$RUNWAY_REPO_CACHE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then rm -rf "$RUNWAY_REPO_CACHE_DIR"/* "$RUNWAY_REPO_CACHE_DIR"/.[!.]* "$RUNWAY_REPO_CACHE_DIR"/..?* 2>/dev/null || true; elif [ -n "${RUNWAY_GIT_OBJECTS_DIR:-}" ] && [ -d "$RUNWAY_REPO_CACHE_DIR/.git/objects/info" ]; then ALT_FILE="$RUNWAY_REPO_CACHE_DIR/.git/objects/info/alternates"; ALT_DIR="$RUNWAY_GIT_OBJECTS_DIR/objects"; if ! grep -Fxq "$ALT_DIR" "$ALT_FILE" 2>/dev/null; then printf '%s\n' "$ALT_DIR" >> "$ALT_FILE" 2>/dev/null || true; fi; fi; fi; elif [ -n "${RUNWAY_GIT_OBJECTS_DIR:-}" ] && command -v git >/dev/null 2>&1; then git config --global fetch.parallel 0 2>/dev/null || true; git config --global fetch.writeCommitGraph true 2>/dev/null || true; git config --global core.commitGraph true 2>/dev/null || true; git config --global core.untrackedCache true 2>/dev/null || true; git config --global core.fsmonitor false 2>/dev/null || true; git config --global gc.auto 0 2>/dev/null || true; git config --global feature.manyFiles true 2>/dev/null || true; git config --global protocol.version 2 2>/dev/null || true; fi;
-if [ -d /home/runner ]; then touch /home/runner/.env 2>/dev/null || true; for k in DOCKER_HOST RUNWAY_HOST_WORK_DIR RUNWAY_CACHE_DIR RUNWAY_REPO_CACHE_DIR RUNWAY_GIT_OBJECTS_DIR GIT_ALTERNATE_OBJECT_DIRECTORIES RUNNER_TOOL_CACHE AGENT_TOOLSDIRECTORY GOMODCACHE GOCACHE NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR PIP_CACHE_DIR CARGO_HOME RUSTUP_HOME CCACHE_DIR SCCACHE_DIR DOCKER_BUILDKIT COMPOSE_DOCKER_CLI_BUILD BUILDX_NO_DEFAULT_ATTESTATIONS MAKEFLAGS GOMAXPROCS CARGO_BUILD_JOBS; do eval "val=\${$k:-}"; if [ -n "$val" ]; then if [ -f /home/runner/.env ] && grep -q "^${k}=" /home/runner/.env 2>/dev/null; then grep -v "^${k}=" /home/runner/.env > /home/runner/.env.tmp 2>/dev/null && mv /home/runner/.env.tmp /home/runner/.env 2>/dev/null || true; fi; printf '%s=%s\n' "$k" "$val" >> /home/runner/.env 2>/dev/null || true; fi; done; fi;
+if [ -d /home/runner ]; then touch /home/runner/.env 2>/dev/null || true; for k in DOCKER_HOST RUNWAY_HOST_WORK_DIR RUNWAY_CACHE_DIR RUNWAY_REPO_CACHE_DIR RUNWAY_GIT_OBJECTS_DIR GIT_ALTERNATE_OBJECT_DIRECTORIES RUNNER_TOOL_CACHE AGENT_TOOLSDIRECTORY RUNWAY_SHARED_RUSTUP_DIR PLAYWRIGHT_BROWSERS_PATH GOMODCACHE GOCACHE NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR PIP_CACHE_DIR CARGO_HOME RUSTUP_HOME CCACHE_DIR SCCACHE_DIR DOCKER_BUILDKIT COMPOSE_DOCKER_CLI_BUILD BUILDX_NO_DEFAULT_ATTESTATIONS MAKEFLAGS GOMAXPROCS CARGO_BUILD_JOBS; do eval "val=\${$k:-}"; if [ -n "$val" ]; then if [ -f /home/runner/.env ] && grep -q "^${k}=" /home/runner/.env 2>/dev/null; then grep -v "^${k}=" /home/runner/.env > /home/runner/.env.tmp 2>/dev/null && mv /home/runner/.env.tmp /home/runner/.env 2>/dev/null || true; fi; printf '%s=%s\n' "$k" "$val" >> /home/runner/.env 2>/dev/null || true; fi; done; fi;
 if [ "${RUNWAY_DIND_PORT_PROXY:-}" = "1" ] && [ -x /usr/local/bin/runway-portfwd ]; then /usr/local/bin/runway-portfwd >/tmp/runway-portfwd.log 2>&1 & fi;
 if [ -x /home/runner/run.sh ]; then exec /home/runner/run.sh --jitconfig "$JIT"; elif [ -x ./run.sh ]; then exec ./run.sh --jitconfig "$JIT"; else exec run.sh --jitconfig "$JIT"; fi`
 
@@ -465,7 +466,7 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 				buildHostDir := filepath.Join(hostCacheRoot, "build", cacheScopeKey)
 				_, statErr := os.Stat(buildHostDir)
 				existed := statErr == nil
-				if prepErr := prepareHostDirForRunner(buildHostDir, []string{"gomod", "gocache", "npm", "bun", "pip", "cargo", "ccache", "sccache", "toolcache"}); prepErr == nil {
+				if prepErr := prepareHostDirForRunner(buildHostDir, []string{"gomod", "gocache", "npm", "bun", "pip", "cargo", "ccache", "sccache", "toolcache", "rustup"}); prepErr == nil {
 					cacheVolume = volCandidate
 					d.cache.TrackVolumeHitMiss(cacheVolume, existed)
 					if req.IsForkPR {
@@ -474,8 +475,26 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 					} else {
 						leaseKey, slotDir := d.cache.AcquireToolCacheSlot(cacheScopeKey)
 						pod.toolSlotLease = leaseKey
+						slotToolDir := filepath.Join(buildHostDir, "toolcache", slotDir)
+						sharedToolDir := filepath.Join(hostCacheRoot, "shared", "toolcache")
+						_ = prepareHostDirForRunner(slotToolDir, nil)
+						_ = prepareHostDirForRunner(sharedToolDir, nil)
+						SeedToolCacheFromShared(sharedToolDir, slotToolDir)
+
+						slotRustupDir := filepath.Join(buildHostDir, "rustup", slotDir)
+						sharedRustupToolchainsDir := filepath.Join(hostCacheRoot, "shared", "rustup", "toolchains")
+						_ = prepareHostDirForRunner(slotRustupDir, []string{"toolchains", "tmp", "downloads", "update-hashes"})
+						_ = prepareHostDirForRunner(sharedRustupToolchainsDir, nil)
+						SeedRustupToolchainsFromShared(sharedRustupToolchainsDir, filepath.Join(slotRustupDir, "toolchains"))
+
+						sharedPlaywrightDir := filepath.Join(hostCacheRoot, "shared", "playwright")
 						binds = append(binds, buildHostDir+":/runway-cache")
 						env = append(env, CacheEnvVarsWithToolCache("/runway-cache", "/runway-cache/toolcache/"+slotDir, buildProfile, vcpu)...)
+						env = append(env, "RUNWAY_SHARED_RUSTUP_DIR=/runway-cache/rustup/"+slotDir)
+						if pwErr := prepareHostDirForRunner(sharedPlaywrightDir, nil); pwErr == nil {
+							binds = append(binds, sharedPlaywrightDir+":/runway-playwright")
+							env = append(env, "PLAYWRIGHT_BROWSERS_PATH=/runway-playwright")
+						}
 					}
 				}
 			} else {
@@ -1796,6 +1815,22 @@ func (d *DockerProvisioner) Terminate(ctx context.Context, providerRef string) e
 				TouchHostMarker(filepath.Join(hostCacheRoot, "dind", scopeKey, fmt.Sprintf("slot-%d", slotIdx)))
 			}
 		}
+		if pod.toolSlotLease != "" {
+			if scopeKey, slotStr, ok := strings.Cut(pod.toolSlotLease, ":"); ok && scopeKey != "" && slotStr != "" &&
+				!strings.Contains(scopeKey, "/") && !strings.Contains(scopeKey, "..") &&
+				!strings.Contains(slotStr, "/") && !strings.Contains(slotStr, "..") {
+				buildHostDir := filepath.Join(hostCacheRoot, "build", scopeKey)
+				slotDir := "slot-" + slotStr
+				PromoteToolCacheToShared(
+					filepath.Join(buildHostDir, "toolcache", slotDir),
+					filepath.Join(hostCacheRoot, "shared", "toolcache"),
+				)
+				PromoteRustupToolchainsToShared(
+					filepath.Join(buildHostDir, "rustup", slotDir, "toolchains"),
+					filepath.Join(hostCacheRoot, "shared", "rustup", "toolchains"),
+				)
+			}
+		}
 	}
 	if pod.dindSlotVol != "" && d.cache != nil {
 		d.cache.ReleaseDinDCacheSlot(pod.dindSlotVol)
@@ -2313,7 +2348,7 @@ func (d *DockerProvisioner) InspectCacheUsage(ctx context.Context) (DockerCacheU
 	if hostCacheRoot := strings.TrimSpace(d.opts.CacheDir); hostCacheRoot != "" {
 		for _, item := range d.listHostCacheItems(ctx, hostCacheRoot) {
 			switch item.kind {
-			case "build", "work":
+			case "build", "work", "shared_asset":
 				buildBytes += item.sizeBytes
 				usage.CacheVolumeCount++
 			case "repo", "gitobj":
@@ -2465,6 +2500,62 @@ func (d *DockerProvisioner) listHostCacheItems(ctx context.Context, root string)
 	addFlat("git-objects", "gitobj", func(k string) string { return "runway-gitobj-" + strings.TrimSuffix(k, ".git") })
 	addSlotted("repos", "repo", func(k string, slot int) string { return fmt.Sprintf("runway-repo-%s-%d", k, slot) })
 	addSlotted("dind", "dind", func(k string, slot int) string { return fmt.Sprintf("runway-dind-cache-%s-%d", k, slot) })
+
+	if tools, err := os.ReadDir(filepath.Join(root, "shared", "toolcache")); err == nil {
+		for _, toolEnt := range tools {
+			if !toolEnt.IsDir() || strings.HasPrefix(toolEnt.Name(), ".") {
+				continue
+			}
+			toolDir := filepath.Join(root, "shared", "toolcache", toolEnt.Name())
+			versions, vErr := os.ReadDir(toolDir)
+			if vErr != nil {
+				continue
+			}
+			for _, verEnt := range versions {
+				if !verEnt.IsDir() || strings.HasPrefix(verEnt.Name(), ".") {
+					continue
+				}
+				p := filepath.Join(toolDir, verEnt.Name())
+				items = append(items, cacheItemEntry{
+					kind:      "shared_asset",
+					name:      "shared-toolcache-" + toolEnt.Name() + "-" + verEnt.Name(),
+					hostPath:  p,
+					sizeBytes: measureMountpointBytes(ctx, p),
+					lastUsed:  HostEntryLastUsed(p),
+				})
+			}
+		}
+	}
+	if toolchains, err := os.ReadDir(filepath.Join(root, "shared", "rustup", "toolchains")); err == nil {
+		for _, tcEnt := range toolchains {
+			if !tcEnt.IsDir() || strings.HasPrefix(tcEnt.Name(), ".") || strings.Contains(tcEnt.Name(), ".runway-tmp-") {
+				continue
+			}
+			p := filepath.Join(root, "shared", "rustup", "toolchains", tcEnt.Name())
+			items = append(items, cacheItemEntry{
+				kind:      "shared_asset",
+				name:      "shared-rustup-" + tcEnt.Name(),
+				hostPath:  p,
+				sizeBytes: measureMountpointBytes(ctx, p),
+				lastUsed:  HostEntryLastUsed(p),
+			})
+		}
+	}
+	if pwEntries, err := os.ReadDir(filepath.Join(root, "shared", "playwright")); err == nil {
+		for _, pwEnt := range pwEntries {
+			if !pwEnt.IsDir() || strings.HasPrefix(pwEnt.Name(), ".") {
+				continue
+			}
+			p := filepath.Join(root, "shared", "playwright", pwEnt.Name())
+			items = append(items, cacheItemEntry{
+				kind:      "shared_asset",
+				name:      "shared-playwright-" + pwEnt.Name(),
+				hostPath:  p,
+				sizeBytes: measureMountpointBytes(ctx, p),
+				lastUsed:  HostEntryLastUsed(p),
+			})
+		}
+	}
 	return items
 }
 
@@ -2475,6 +2566,9 @@ func (d *DockerProvisioner) removeCacheItem(ctx context.Context, item cacheItemE
 	if item.hostPath != "" {
 		if err := os.RemoveAll(item.hostPath); err != nil {
 			return false
+		}
+		if item.kind == "shared_asset" {
+			_ = os.Remove(item.hostPath + ".complete")
 		}
 		if d.cache != nil {
 			d.cache.ForgetVolume(item.name)
@@ -2666,7 +2760,7 @@ func (d *DockerProvisioner) PruneCache(ctx context.Context, scope string) (Prune
 		for _, item := range allItems {
 			switch normScope {
 			case "build_cache":
-				if item.kind != "build" && item.kind != "work" {
+				if item.kind != "build" && item.kind != "work" && item.kind != "shared_asset" {
 					continue
 				}
 			case "repo_cache":
@@ -2798,7 +2892,7 @@ func (d *DockerProvisioner) EnforceCacheBudget(ctx context.Context, opts CacheBu
 	freedBytes += anonReclaimed
 
 	// 2-5. Evict unleased caches by priority tier, oldest lastUsed first (LRU).
-	for _, kind := range []string{"dind", "repo", "build", "gitobj"} {
+	for _, kind := range []string{"dind", "repo", "build", "shared_asset", "gitobj"} {
 		if reclaimedForBudget >= bytesToFree {
 			break
 		}

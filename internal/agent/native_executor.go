@@ -89,9 +89,9 @@ func (e *NativeExecutor) PruneCache(_ context.Context, scope string) (CachePrune
 		return CachePruneReport{Scope: scope}, fmt.Errorf("%w: invalid prune cache scope %q", domain.ErrValidation, scope)
 	}
 	report := CachePruneReport{Scope: norm}
-	pruneRoots := make([]string, 0, 2)
+	pruneRoots := make([]string, 0, 3)
 	if norm == "all" || norm == "build_cache" {
-		pruneRoots = append(pruneRoots, filepath.Join(base, "build-cache"))
+		pruneRoots = append(pruneRoots, filepath.Join(base, "build-cache"), filepath.Join(base, "shared"))
 	}
 	if norm == "all" || norm == "repo_cache" {
 		pruneRoots = append(pruneRoots, filepath.Join(base, "repo-cache"))
@@ -235,10 +235,20 @@ func (e *NativeExecutor) ExecuteWithLogs(ctx context.Context, task *TaskPayload,
 				leaseKey, slotDir := e.cache.AcquireToolCacheSlot(scopeKey)
 				defer e.cache.ReleaseToolCacheSlot(leaseKey)
 				toolDir := filepath.Join(cacheRoot, "toolcache", slotDir)
+				sharedToolDir := filepath.Join(e.cacheRootBase(), "shared", "toolcache")
 				for _, sub := range []string{"gomod", "gocache", "npm", "bun", "pip", "cargo", "ccache", "sccache", "toolcache"} {
 					_ = os.MkdirAll(filepath.Join(cacheRoot, sub), 0o755)
 				}
 				_ = os.MkdirAll(toolDir, 0o755)
+				_ = os.MkdirAll(sharedToolDir, 0o755)
+				orchestrator.SeedToolCacheFromShared(sharedToolDir, toolDir)
+				defer orchestrator.PromoteToolCacheToShared(toolDir, sharedToolDir)
+
+				sharedPlaywrightDir := filepath.Join(e.cacheRootBase(), "shared", "playwright")
+				if pwErr := os.MkdirAll(sharedPlaywrightDir, 0o755); pwErr == nil {
+					orchestrator.TouchHostMarker(sharedPlaywrightDir)
+					env = append(env, "PLAYWRIGHT_BROWSERS_PATH="+sharedPlaywrightDir)
+				}
 				vcpu := task.VCPU
 				if vcpu <= 0 {
 					vcpu = runtime.NumCPU()

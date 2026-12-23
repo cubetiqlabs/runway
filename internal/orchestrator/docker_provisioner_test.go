@@ -2044,3 +2044,238 @@ func TestDockerProvisionerHostDockerModeGVisorFallbackAndHostWorkPath(t *testing
 		t.Fatalf("expected ephemeral host work dir %s removed on Terminate, err=%v", workHostDir, err)
 	}
 }
+
+func TestDockerProvisionerHostSharedAssetsAcrossReposAndForkIsolation(t *testing.T) {
+	cacheDir := t.TempDir()
+	var capturedCreates []map[string]any
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{"NCPU": 4, "MemTotal": int64(8) * 1024 * 1024 * 1024})
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode create body: %v", err)
+			}
+			capturedCreates = append(capturedCreates, body)
+			w.WriteHeader(http.StatusCreated)
+			id := "cid-" + string(rune('a'+len(capturedCreates)-1))
+			_, _ = w.Write([]byte(`{"Id":"` + id + `"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/containers/"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/system/df":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{}, "Images": []any{}, "BuildCache": []any{}, "Containers": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/volumes":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/containers/json":
+			_ = json.NewEncoder(w).Encode([]any{})
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ContainersDeleted": []any{}, "SpaceReclaimed": 0})
+		case r.Method == http.MethodPost && r.URL.Path == "/images/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ImagesDeleted": []any{}, "SpaceReclaimed": 0})
+		case r.Method == http.MethodPost && r.URL.Path == "/volumes/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"VolumesDeleted": []any{}, "SpaceReclaimed": 0})
+		case r.Method == http.MethodPost && r.URL.Path == "/build/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"SpaceReclaimed": 0})
+		default:
+			t.Fatalf("unexpected docker request: %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer ts.Close()
+
+	prov := NewDockerProvisionerWithOptions(ts.URL, DockerOptions{
+		MountDockerSocket: true,
+		CacheEnabled:      true,
+		CacheDir:          cacheDir,
+		SandboxRuntime:    "none",
+	})
+
+	pool := domain.RunnerPool{
+		Slug:           "runway-ubuntu-4vcpu",
+		ContainerImage: "ghcr.io/cubetiqlabs/runway-runner:latest",
+		VCPU:           2,
+		MemoryMB:       2048,
+		CacheEnabled:   true,
+		CacheScope:     "repo",
+	}
+
+	// 1. Provision Repo A (trusted).
+	resA, err := prov.Provision(context.Background(), ProvisionRequest{
+		RunnerID:         uuid.New(),
+		RunnerName:       "runway-a",
+		EncodedJITConfig: "jit-a",
+		RepoFullName:     "org/repo-a",
+		Pool:             pool,
+	})
+	if err != nil {
+		t.Fatalf("provision repo A: %v", err)
+	}
+	createA := capturedCreates[0]
+	envA := toStringSlice(createA["Env"])
+	bindsA := toStringSlice(createA["HostConfig"].(map[string]any)["Binds"])
+	if !containsString(envA, "PLAYWRIGHT_BROWSERS_PATH=/runway-playwright") {
+		t.Fatalf("expected PLAYWRIGHT_BROWSERS_PATH for repo A, got %v", envA)
+	}
+	if !containsString(envA, "RUNWAY_SHARED_RUSTUP_DIR=/runway-cache/rustup/slot-0") {
+		t.Fatalf("expected RUNWAY_SHARED_RUSTUP_DIR for repo A, got %v", envA)
+	}
+	if !containsString(bindsA, filepath.Join(cacheDir, "shared", "playwright")+":/runway-playwright") {
+		t.Fatalf("expected /runway-playwright bind for repo A, got %v", bindsA)
+	}
+	// Verify defaultRunnerCmd syntax with the new RUNWAY_SHARED_RUSTUP_DIR wiring.
+	cmdA := toStringSlice(createA["Cmd"])
+	if len(cmdA) != 1 || !strings.Contains(cmdA[0], "RUNWAY_SHARED_RUSTUP_DIR") {
+		t.Fatalf("expected RUNWAY_SHARED_RUSTUP_DIR in runner cmd")
+	}
+	if out, err := exec.Command("sh", "-n", "-c", cmdA[0]).CombinedOutput(); err != nil {
+		t.Fatalf("defaultRunnerCmd failed POSIX sh -n syntax check: %v (%s)", err, string(out))
+	}
+
+	// Simulate Repo A installing Go in toolcache, a pinned Rust toolchain, and a Playwright browser.
+	scopeA := prov.cache.ScopeKey(pool.Slug, "org/repo-a", "repo")
+	goDirA := filepath.Join(cacheDir, "build", scopeA, "toolcache", "slot-0", "go", "1.27.5", "x64")
+	if err := os.MkdirAll(goDirA, 0o755); err != nil {
+		t.Fatalf("mkdir goDirA: %v", err)
+	}
+	goFileA := filepath.Join(goDirA, "go")
+	if err := os.WriteFile(goFileA, make([]byte, 2048), 0o755); err != nil {
+		t.Fatalf("write goFileA: %v", err)
+	}
+	if err := os.WriteFile(goDirA+".complete", []byte("ok"), 0o644); err != nil {
+		t.Fatalf("write go complete: %v", err)
+	}
+	tcDirA := filepath.Join(cacheDir, "build", scopeA, "rustup", "slot-0", "toolchains", "1.100.0-x86_64-unknown-linux-gnu", "bin")
+	if err := os.MkdirAll(tcDirA, 0o755); err != nil {
+		t.Fatalf("mkdir tcDirA: %v", err)
+	}
+	rustcA := filepath.Join(tcDirA, "rustc")
+	if err := os.WriteFile(rustcA, make([]byte, 2048), 0o755); err != nil {
+		t.Fatalf("write rustcA: %v", err)
+	}
+	pwChromium := filepath.Join(cacheDir, "shared", "playwright", "chromium-1148")
+	if err := os.MkdirAll(pwChromium, 0o755); err != nil {
+		t.Fatalf("mkdir pwChromium: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pwChromium, "chrome"), make([]byte, 1024), 0o755); err != nil {
+		t.Fatalf("write chrome: %v", err)
+	}
+
+	if err := prov.Terminate(context.Background(), resA.ProviderRef); err != nil {
+		t.Fatalf("terminate repo A: %v", err)
+	}
+
+	// 2. Provision Repo B (different repo) and verify zero-copy hardlink pre-seeding.
+	resB, err := prov.Provision(context.Background(), ProvisionRequest{
+		RunnerID:         uuid.New(),
+		RunnerName:       "runway-b",
+		EncodedJITConfig: "jit-b",
+		RepoFullName:     "org/repo-b",
+		Pool:             pool,
+	})
+	if err != nil {
+		t.Fatalf("provision repo B: %v", err)
+	}
+	defer func() { _ = prov.Terminate(context.Background(), resB.ProviderRef) }()
+
+	scopeB := prov.cache.ScopeKey(pool.Slug, "org/repo-b", "repo")
+	goFileB := filepath.Join(cacheDir, "build", scopeB, "toolcache", "slot-0", "go", "1.27.5", "x64", "go")
+	infoGoA, err := os.Stat(goFileA)
+	if err != nil {
+		t.Fatalf("stat goFileA: %v", err)
+	}
+	infoGoB, err := os.Stat(goFileB)
+	if err != nil {
+		t.Fatalf("stat seeded goFileB: %v", err)
+	}
+	if !os.SameFile(infoGoA, infoGoB) {
+		t.Fatalf("expected repo B toolcache seeded via zero-copy hardlink from repo A")
+	}
+
+	rustcB := filepath.Join(cacheDir, "build", scopeB, "rustup", "slot-0", "toolchains", "1.100.0-x86_64-unknown-linux-gnu", "bin", "rustc")
+	infoRustA, err := os.Stat(rustcA)
+	if err != nil {
+		t.Fatalf("stat rustcA: %v", err)
+	}
+	infoRustB, err := os.Stat(rustcB)
+	if err != nil {
+		t.Fatalf("stat seeded rustcB: %v", err)
+	}
+	if !os.SameFile(infoRustA, infoRustB) {
+		t.Fatalf("expected repo B rustup toolchain seeded via zero-copy hardlink from repo A")
+	}
+
+	// 3. Fork PR must NEVER receive shared mounts or RUNWAY_SHARED_RUSTUP_DIR.
+	resFork, err := prov.Provision(context.Background(), ProvisionRequest{
+		RunnerID:         uuid.New(),
+		RunnerName:       "runway-fork",
+		EncodedJITConfig: "jit-fork",
+		RepoFullName:     "org/repo-b",
+		IsForkPR:         true,
+		Pool:             pool,
+	})
+	if err != nil {
+		t.Fatalf("provision fork PR: %v", err)
+	}
+	defer func() { _ = prov.Terminate(context.Background(), resFork.ProviderRef) }()
+	createFork := capturedCreates[2]
+	envFork := toStringSlice(createFork["Env"])
+	bindsFork := toStringSlice(createFork["HostConfig"].(map[string]any)["Binds"])
+	for _, e := range envFork {
+		if strings.HasPrefix(e, "RUNWAY_SHARED_RUSTUP_DIR=") || strings.HasPrefix(e, "PLAYWRIGHT_BROWSERS_PATH=") {
+			t.Fatalf("fork PR must not receive shared asset env %q", e)
+		}
+	}
+	for _, b := range bindsFork {
+		if strings.Contains(b, "playwright") || strings.Contains(b, filepath.Join(cacheDir, "shared")) {
+			t.Fatalf("fork PR must not mount shared asset dir %q", b)
+		}
+	}
+	if !containsString(bindsFork, filepath.Join(cacheDir, "build", scopeB)+":/runway-cache:ro") {
+		t.Fatalf("expected fork PR build cache mounted read-only, got %v", bindsFork)
+	}
+
+	// 4. InspectCacheUsage counts shared assets.
+	usage, err := prov.InspectCacheUsage(context.Background())
+	if err != nil {
+		t.Fatalf("InspectCacheUsage: %v", err)
+	}
+	if usage.CacheVolumeCount < 5 {
+		t.Fatalf("expected shared assets counted in CacheVolumeCount (>=5), got %d", usage.CacheVolumeCount)
+	}
+
+	// 5. PruneCache("build_cache") removes shared assets and rustup sibling .complete marker.
+	report, err := prov.PruneCache(context.Background(), "build_cache")
+	if err != nil {
+		t.Fatalf("PruneCache(build_cache): %v", err)
+	}
+	if report.VolumesRemoved < 3 {
+		t.Fatalf("expected PruneCache to remove build+shared assets, got %+v", report)
+	}
+	for _, gone := range []string{
+		filepath.Join(cacheDir, "shared", "toolcache", "go", "1.27.5"),
+		filepath.Join(cacheDir, "shared", "rustup", "toolchains", "1.100.0-x86_64-unknown-linux-gnu"),
+		filepath.Join(cacheDir, "shared", "rustup", "toolchains", "1.100.0-x86_64-unknown-linux-gnu.complete"),
+		filepath.Join(cacheDir, "shared", "playwright", "chromium-1148"),
+	} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected %s pruned by build_cache, err=%v", gone, err)
+		}
+	}
+}
+
+func toStringSlice(v any) []string {
+	raw, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
