@@ -165,6 +165,24 @@ if [ "${WITH_GVISOR}" = "true" ]; then
   fi
 fi
 
+case "${DOCKER_MODE}" in
+  host)
+    ISOLATED_DIND="false"
+    MOUNT_DOCKER_SOCKET="true"
+    if [ "${SANDBOX_SET}" = "false" ]; then
+      SANDBOX="runc"
+    fi
+    ;;
+  dind)
+    ISOLATED_DIND="true"
+    MOUNT_DOCKER_SOCKET="false"
+    ;;
+  none)
+    ISOLATED_DIND="false"
+    MOUNT_DOCKER_SOCKET="false"
+    ;;
+esac
+
 command -v curl >/dev/null 2>&1 || err "curl is required."
 command -v tar >/dev/null 2>&1 || err "tar is required."
 

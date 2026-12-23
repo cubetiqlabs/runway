@@ -462,11 +462,17 @@ func TestResolveDockerOptionsModesAndCacheEnv(t *testing.T) {
 		t.Fatalf("unexpected parsed config: %+v", cfg)
 	}
 	optsHost := ResolveDockerOptions(cfg)
-	if !optsHost.MountDockerSocket || optsHost.IsolatedDinD || optsHost.CacheDir != "/mnt/data/runway-cache" || optsHost.CacheDiskHighWater != 85 {
+	if !optsHost.MountDockerSocket || optsHost.IsolatedDinD || optsHost.SandboxRuntime != "runc" || optsHost.WorkDir != cfg.WorkDir || optsHost.CacheDir != "/mnt/data/runway-cache" || optsHost.CacheDiskHighWater != 85 {
 		t.Fatalf("unexpected host mode options: %+v", optsHost)
+	}
+	cfg.SandboxRuntime = "gvisor"
+	optsHostGVisor := ResolveDockerOptions(cfg)
+	if optsHostGVisor.SandboxRuntime != "runc" {
+		t.Fatalf("expected host mode to normalize gvisor SandboxRuntime to runc, got %q", optsHostGVisor.SandboxRuntime)
 	}
 
 	cfg.DockerMode = "dind"
+	cfg.SandboxRuntime = "auto"
 	optsDinD := ResolveDockerOptions(cfg)
 	if optsDinD.MountDockerSocket || !optsDinD.IsolatedDinD {
 		t.Fatalf("unexpected dind mode options: %+v", optsDinD)
