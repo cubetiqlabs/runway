@@ -934,6 +934,8 @@ func TestDockerProvisionerCacheInspectAndPrune(t *testing.T) {
 					{"Size": int64(64 * 1024 * 1024), "InUse": false},
 				},
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/containers/json":
+			_ = json.NewEncoder(w).Encode([]any{})
 		case r.Method == http.MethodGet && r.URL.Path == "/volumes":
 			_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{}})
 		case r.Method == http.MethodPost && r.URL.Path == "/containers/prune":
@@ -1230,6 +1232,8 @@ func TestDockerProvisionerMountpointFallbackAndFullReclaim(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/system/df":
 			w.WriteHeader(http.StatusInternalServerError)
+		case r.Method == http.MethodGet && r.URL.Path == "/containers/json":
+			_ = json.NewEncoder(w).Encode([]any{})
 		case r.Method == http.MethodGet && r.URL.Path == "/volumes":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"Volumes": []map[string]any{
@@ -1507,5 +1511,301 @@ func TestDockerProvisionerWorkVolumePermissions(t *testing.T) {
 	}
 	if workIdx == -1 || repoIdx == -1 || workIdx >= repoIdx {
 		t.Fatalf("expected /home/runner/_work bind (%d) before /home/runner/_work/cubis-gh/cubis-gh bind (%d), got %v", workIdx, repoIdx, nonDinDHC["Binds"])
+	}
+}
+
+func TestDockerProvisionerReapOrphanedContainers(t *testing.T) {
+	now := time.Now().Unix()
+	var deleted []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/containers/json":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"Id": "exited-runner", "Names": []string{"/runner-old"}, "State": "exited", "Created": now - 200, "Labels": map[string]string{"runway.managed": "true", "runway.role": "runner", "runway.runner_id": "r1"}},
+				{"Id": "orphan-dind", "Names": []string{"/runway-dind-gone"}, "State": "running", "Created": now - 120, "Labels": map[string]string{"runway.managed": "true", "runway.role": "sidecar", "runway.runner_id": "gone"}},
+				{"Id": "fresh-dind", "Names": []string{"/runway-dind-new"}, "State": "running", "Created": now - 10, "Labels": map[string]string{"runway.managed": "true", "runway.role": "sidecar", "runway.runner_id": "starting"}},
+				{"Id": "active-dind", "Names": []string{"/runway-dind-alive"}, "State": "running", "Created": now - 300, "Labels": map[string]string{"runway.managed": "true", "runway.role": "sidecar", "runway.runner_id": "alive"}},
+				{"Id": "active-runner", "Names": []string{"/runner-alive"}, "State": "running", "Created": now - 290, "Labels": map[string]string{"runway.managed": "true", "runway.role": "runner", "runway.runner_id": "alive"}},
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/containers/"):
+			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/containers/"))
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer ts.Close()
+
+	prov := NewDockerProvisioner(ts.URL)
+	removed := prov.ReapOrphanedContainers(context.Background())
+	if removed != 2 {
+		t.Fatalf("expected 2 containers reaped (exited-runner + orphan-dind), got %d (deleted=%v)", removed, deleted)
+	}
+	joined := strings.Join(deleted, ",")
+	if !strings.Contains(joined, "exited-runner") || !strings.Contains(joined, "orphan-dind") {
+		t.Fatalf("expected exited-runner and orphan-dind deleted, got %v", deleted)
+	}
+	if strings.Contains(joined, "fresh-dind") || strings.Contains(joined, "active-dind") || strings.Contains(joined, "active-runner") {
+		t.Fatalf("must preserve fresh and active containers, deleted=%v", deleted)
+	}
+}
+
+func TestDockerProvisionerHostCacheAndSharedGitObjects(t *testing.T) {
+	cacheDir := t.TempDir()
+	creates := make(map[string]map[string]any)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"NCPU":     8,
+				"MemTotal": int64(16) * 1024 * 1024 * 1024,
+				"Runtimes": map[string]any{"runc": map[string]any{}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
+			name := r.URL.Query().Get("name")
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			creates[name] = req
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"Id": "id-" + name})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/system/df":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Images": []any{}, "Volumes": []any{}, "Containers": []any{}, "BuildCache": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/volumes":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{}})
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Fatalf("unexpected docker request (host cache mode should not create docker volumes): %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer ts.Close()
+
+	prov := NewDockerProvisionerWithOptions(ts.URL, DockerOptions{
+		IsolatedDinD:   true,
+		SandboxRuntime: "runc",
+		CacheEnabled:   true,
+		CacheDir:       cacheDir,
+	})
+	runnerID := uuid.New()
+	res, err := prov.Provision(context.Background(), ProvisionRequest{
+		RunnerID:         runnerID,
+		RunnerName:       "runner-host-cache",
+		EncodedJITConfig: "jit",
+		RepoFullName:     "cubetiqlabs/cubis-gh",
+		Pool: domain.RunnerPool{
+			Slug:              "ultra-8",
+			VCPU:              4,
+			MemoryMB:          4096,
+			BuildProfile:      "ultra",
+			CacheEnabled:      true,
+			CacheScope:        "repo",
+			RepoCacheEnabled:  true,
+			ImageCacheEnabled: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Provision with host CacheDir failed: %v", err)
+	}
+
+	runnerReq := creates["runner-host-cache"]
+	if runnerReq == nil {
+		t.Fatal("missing runner container payload")
+	}
+	runnerLabels := runnerReq["Labels"].(map[string]any)
+	if runnerLabels["runway.role"] != "runner" {
+		t.Fatalf("expected runway.role=runner, got %v", runnerLabels["runway.role"])
+	}
+	hc := runnerReq["HostConfig"].(map[string]any)
+	var workIdx, repoIdx, gitObjIdx, buildIdx = -1, -1, -1, -1
+	var repoHostDir, gitObjHostDir, workHostDir string
+	for i, rawBind := range hc["Binds"].([]any) {
+		src, dst, _ := strings.Cut(rawBind.(string), ":")
+		switch {
+		case dst == "/runway-cache":
+			buildIdx = i
+		case dst == "/home/runner/_work":
+			workIdx = i
+			workHostDir = src
+		case dst == "/home/runner/_work/cubis-gh/cubis-gh":
+			repoIdx = i
+			repoHostDir = src
+		case strings.HasPrefix(dst, "/runway-git-objects/"):
+			gitObjIdx = i
+			gitObjHostDir = src
+		}
+	}
+	if buildIdx == -1 || workIdx == -1 || repoIdx == -1 || gitObjIdx == -1 || workIdx >= repoIdx {
+		t.Fatalf("unexpected runner binds: %v", hc["Binds"])
+	}
+
+	var envList []string
+	for _, e := range runnerReq["Env"].([]any) {
+		envList = append(envList, e.(string))
+	}
+	var hasGitObjEnv, hasAlternatesEnv bool
+	for _, e := range envList {
+		if strings.HasPrefix(e, "RUNWAY_GIT_OBJECTS_DIR=/runway-git-objects/") {
+			hasGitObjEnv = true
+		}
+		if strings.HasPrefix(e, "GIT_ALTERNATE_OBJECT_DIRECTORIES=/runway-git-objects/") {
+			hasAlternatesEnv = true
+		}
+	}
+	if !hasGitObjEnv || !hasAlternatesEnv {
+		t.Fatalf("expected RUNWAY_GIT_OBJECTS_DIR and GIT_ALTERNATE_OBJECT_DIRECTORIES in env, got %v", envList)
+	}
+
+	var sidecarReq map[string]any
+	for name, body := range creates {
+		if strings.HasPrefix(name, "runway-dind-") {
+			sidecarReq = body
+			break
+		}
+	}
+	if sidecarReq == nil {
+		t.Fatal("missing DinD sidecar payload")
+	}
+	sidecarLabels := sidecarReq["Labels"].(map[string]any)
+	if sidecarLabels["runway.role"] != "sidecar" {
+		t.Fatalf("expected sidecar runway.role=sidecar, got %v", sidecarLabels["runway.role"])
+	}
+	shc := sidecarReq["HostConfig"].(map[string]any)
+	var hasHostDinDBind bool
+	for _, rawBind := range shc["Binds"].([]any) {
+		b := rawBind.(string)
+		if strings.HasPrefix(b, cacheDir) && strings.HasSuffix(b, ":/var/lib/docker") {
+			hasHostDinDBind = true
+		}
+	}
+	if !hasHostDinDBind {
+		t.Fatalf("expected sidecar /var/lib/docker bind-mounted from CacheDir, got %v", shc["Binds"])
+	}
+
+	// Simulate pack/idx files written by git fetch and verify zero-copy hardlink sync on Terminate.
+	packDir := filepath.Join(repoHostDir, ".git", "objects", "pack")
+	if err := os.MkdirAll(packDir, 0o755); err != nil {
+		t.Fatalf("mkdir packDir: %v", err)
+	}
+	srcPack := filepath.Join(packDir, "pack-test123.pack")
+	srcIdx := filepath.Join(packDir, "pack-test123.idx")
+	data := make([]byte, 2*1024*1024)
+	if err := os.WriteFile(srcPack, data, 0o644); err != nil {
+		t.Fatalf("write pack: %v", err)
+	}
+	if err := os.WriteFile(srcIdx, []byte("idx"), 0o644); err != nil {
+		t.Fatalf("write idx: %v", err)
+	}
+
+	usage, err := prov.InspectCacheUsage(context.Background())
+	if err != nil {
+		t.Fatalf("InspectCacheUsage failed: %v", err)
+	}
+	if usage.RepoCacheMB < 2 || usage.CacheVolumeCount < 4 {
+		t.Fatalf("expected host cache usage reported (RepoCacheMB>=2, vols>=4), got %+v", usage)
+	}
+
+	if err := prov.Terminate(context.Background(), res.ProviderRef); err != nil {
+		t.Fatalf("Terminate failed: %v", err)
+	}
+	dstPack := filepath.Join(gitObjHostDir, "objects", "pack", "pack-test123.pack")
+	dstIdx := filepath.Join(gitObjHostDir, "objects", "pack", "pack-test123.idx")
+	fiSrc, err1 := os.Stat(srcPack)
+	fiDst, err2 := os.Stat(dstPack)
+	if err1 != nil || err2 != nil || !os.SameFile(fiSrc, fiDst) {
+		t.Fatalf("expected zero-copy hardlink for pack file: err1=%v err2=%v same=%v", err1, err2, err1 == nil && err2 == nil && os.SameFile(fiSrc, fiDst))
+	}
+	if _, err := os.Stat(dstIdx); err != nil {
+		t.Fatalf("expected synced idx file %s: %v", dstIdx, err)
+	}
+	if _, err := os.Stat(workHostDir); !os.IsNotExist(err) {
+		t.Fatalf("expected ephemeral host work dir %s removed on Terminate, err=%v", workHostDir, err)
+	}
+}
+
+func TestDockerProvisionerEnforceCacheBudgetLRU(t *testing.T) {
+	cacheDir := t.TempDir()
+	mkSizedDir := func(rel string, mb int, age time.Duration) string {
+		p := filepath.Join(cacheDir, rel)
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		buf := make([]byte, mb*1024*1024)
+		if err := os.WriteFile(filepath.Join(p, "data.bin"), buf, 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+		ts := time.Now().UTC().Add(-age)
+		marker := filepath.Join(p, hostLastUsedMarker)
+		_ = os.WriteFile(marker, []byte{}, 0o666)
+		_ = os.Chtimes(marker, ts, ts)
+		_ = os.Chtimes(p, ts, ts)
+		return p
+	}
+
+	dindLeased := mkSizedDir("dind/scope/slot-0", 2, 10*time.Hour)
+	dindOldest := mkSizedDir("dind/scope/slot-1", 2, 8*time.Hour)
+	dindNewer := mkSizedDir("dind/scope/slot-2", 2, 2*time.Hour)
+	repoSlot := mkSizedDir("repos/rkey/slot-0", 2, 6*time.Hour)
+	staleWork := mkSizedDir("work/stale1", 1, 15*time.Minute)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/containers/json":
+			_ = json.NewEncoder(w).Encode([]any{})
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ContainersDeleted": []string{}, "SpaceReclaimed": int64(0)})
+		case r.Method == http.MethodGet && r.URL.Path == "/system/df":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/volumes":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/build/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"SpaceReclaimed": int64(0)})
+		case r.Method == http.MethodPost && r.URL.Path == "/volumes/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"VolumesDeleted": []string{}, "SpaceReclaimed": int64(0)})
+		case r.Method == http.MethodPost && r.URL.Path == "/images/prune":
+			t.Fatalf("must not prune images when disk high-water is not exceeded")
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer ts.Close()
+
+	prov := NewDockerProvisionerWithOptions(ts.URL, DockerOptions{
+		CacheEnabled: true,
+		CacheDir:     cacheDir,
+	})
+	// Lease dind slot-0 so LRU GC skips it.
+	leased, _ := prov.cache.AcquireDinDCacheSlot("scope")
+	defer prov.cache.ReleaseDinDCacheSlot(leased)
+
+	// Remaining total after staleWork eviction is 8 MB; MaxBytes=7 MB -> target 5.6 MB -> must evict ~2.4 MB (both unleased DinD slots = 4 MB, keeping repoSlot and leased slot-0).
+	rep, err := prov.EnforceCacheBudget(context.Background(), CacheBudgetOptions{
+		MaxBytes:         7 * 1024 * 1024,
+		DiskHighWaterPct: 99,
+	})
+	if err != nil {
+		t.Fatalf("EnforceCacheBudget failed: %v", err)
+	}
+	if rep.Scope != "auto_lru" || rep.VolumesRemoved < 3 {
+		t.Fatalf("expected auto_lru report with >=3 entries removed, got %+v", rep)
+	}
+	if _, err := os.Stat(staleWork); !os.IsNotExist(err) {
+		t.Fatalf("expected stale work dir removed, err=%v", err)
+	}
+	if _, err := os.Stat(dindLeased); err != nil {
+		t.Fatalf("leased DinD slot must never be evicted: %v", err)
+	}
+	if _, err := os.Stat(dindOldest); !os.IsNotExist(err) {
+		t.Fatalf("expected oldest unleased DinD slot evicted, err=%v", err)
+	}
+	if _, err := os.Stat(dindNewer); !os.IsNotExist(err) {
+		t.Fatalf("expected second unleased DinD slot evicted to hit 80%% target, err=%v", err)
+	}
+	if _, err := os.Stat(repoSlot); err != nil {
+		t.Fatalf("expected repo slot preserved once DinD eviction satisfied budget: %v", err)
 	}
 }

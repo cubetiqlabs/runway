@@ -33,6 +33,7 @@ type CachePruneReport struct {
 // MetricsCollector samples host CPU, memory, disk, load, uptime, and cache telemetry.
 type MetricsCollector struct {
 	workDir   string
+	cacheRoot string
 	startedAt time.Time
 
 	mu       sync.Mutex
@@ -47,13 +48,29 @@ type cpuSample struct {
 }
 
 func NewMetricsCollector(workDir string) *MetricsCollector {
+	return NewMetricsCollectorWithCacheDir(workDir, "")
+}
+
+func NewMetricsCollectorWithCacheDir(workDir, cacheDir string) *MetricsCollector {
+	base := cacheDir
+	if base == "" {
+		base = workDir
+	}
 	m := &MetricsCollector{
 		workDir:   workDir,
-		cacheDir:  filepath.Join(workDir, "build-cache"),
+		cacheRoot: cacheDir,
+		cacheDir:  filepath.Join(base, "build-cache"),
 		startedAt: time.Now(),
 	}
 	m.initPlatformMetrics()
 	return m
+}
+
+func (m *MetricsCollector) diskPath() string {
+	if m.cacheRoot != "" {
+		return m.cacheRoot
+	}
+	return m.workDir
 }
 
 func (m *MetricsCollector) Collect(
@@ -70,8 +87,15 @@ func (m *MetricsCollector) Collect(
 		hitRate = round1(float64(cacheHits) * 100.0 / float64(total))
 	}
 
-	localBuildMB := quickDirSizeMB(m.cacheDir, 2000)
-	localRepoMB := quickDirSizeMB(filepath.Join(m.workDir, "repo-cache"), 2000)
+	var localBuildMB, localRepoMB int64
+	if cacheUsage.CacheVolumeCount == 0 && cacheUsage.BuildCacheMB == 0 && cacheUsage.RepoCacheMB == 0 {
+		repoBase := m.workDir
+		if m.cacheRoot != "" {
+			repoBase = m.cacheRoot
+		}
+		localBuildMB = quickDirSizeMB(m.cacheDir, 2000)
+		localRepoMB = quickDirSizeMB(filepath.Join(repoBase, "repo-cache"), 2000)
+	}
 	buildCacheMB := cacheUsage.BuildCacheMB + localBuildMB
 	repoCacheMB := cacheUsage.RepoCacheMB + localRepoMB
 	totalCacheMB := buildCacheMB + repoCacheMB + cacheUsage.DinDCacheMB + cacheUsage.DockerBuildCacheMB

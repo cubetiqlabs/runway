@@ -17,6 +17,7 @@ type Config struct {
 	Runtime              string // auto | native | docker
 	SandboxRuntime       string // auto | gvisor | runsc | runc | none | <custom>
 	DockerSocket         string
+	DockerMode           string // "" | dind | host | none
 	RunnerDockerHost     string
 	RunnerNetwork        string
 	MountDockerSocket    bool
@@ -39,6 +40,9 @@ type Config struct {
 	Version              string
 	CacheEnabled         bool
 	CacheMaxGB           int
+	CacheDir             string
+	CacheGCInterval      time.Duration
+	CacheDiskHighWater   int
 	PrewarmImages        bool
 	PruneOnDrain         bool
 	MaxDownloadMbps      int
@@ -63,6 +67,8 @@ func DefaultConfig(version string) Config {
 		Version:           version,
 		CacheEnabled:      true,
 		CacheMaxGB:        20,
+		CacheGCInterval:   5 * time.Minute,
+		CacheDiskHighWater: 80,
 		PrewarmImages:     true,
 		PruneOnDrain:      true,
 	}
@@ -88,6 +94,9 @@ func (c *Config) ApplyEnvAndFile(configPath string) error {
 	}
 	if v := strings.TrimSpace(os.Getenv("RUNWAY_AGENT_DOCKER_SOCKET")); v != "" {
 		c.DockerSocket = v
+	}
+	if v := strings.TrimSpace(os.Getenv("RUNWAY_AGENT_DOCKER_MODE")); v != "" {
+		c.DockerMode = strings.ToLower(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("RUNWAY_AGENT_RUNNER_DOCKER_HOST")); v != "" {
 		c.RunnerDockerHost = v
@@ -154,6 +163,26 @@ func (c *Config) ApplyEnvAndFile(configPath string) error {
 	if v := strings.TrimSpace(os.Getenv("RUNWAY_AGENT_CACHE_ENABLED")); v != "" {
 		c.CacheEnabled = !strings.EqualFold(v, "false") && v != "0"
 	}
+	if v := strings.TrimSpace(os.Getenv("RUNWAY_AGENT_CACHE_DIR")); v != "" {
+		c.CacheDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("RUNWAY_AGENT_CACHE_MAX_GB")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n >= 0 {
+			c.CacheMaxGB = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("RUNWAY_AGENT_CACHE_GC_INTERVAL")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			c.CacheGCInterval = d
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("RUNWAY_AGENT_CACHE_DISK_HIGH_WATER")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n >= 0 {
+			c.CacheDiskHighWater = n
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("RUNWAY_AGENT_PREWARM_IMAGES")); v != "" {
 		c.PrewarmImages = !strings.EqualFold(v, "false") && v != "0"
 	}
@@ -186,6 +215,21 @@ func (c *Config) NormalizeAndValidate(requireAuth bool) error {
 		}
 	default:
 		return fmt.Errorf("invalid runtime %q: must be 'auto', 'native', or 'docker'", c.Runtime)
+	}
+	c.DockerMode = strings.ToLower(strings.TrimSpace(c.DockerMode))
+	switch c.DockerMode {
+	case "", "dind", "host", "none":
+	default:
+		return fmt.Errorf("invalid docker-mode %q: must be 'dind', 'host', or 'none'", c.DockerMode)
+	}
+	c.CacheDir = strings.TrimSpace(c.CacheDir)
+	if c.CacheDiskHighWater < 0 {
+		c.CacheDiskHighWater = 0
+	} else if c.CacheDiskHighWater > 98 {
+		c.CacheDiskHighWater = 98
+	}
+	if c.CacheMaxGB < 0 {
+		c.CacheMaxGB = 0
 	}
 	if c.Concurrency <= 0 {
 		c.Concurrency = 1
@@ -291,19 +335,31 @@ func IsLocalUnixSocket(dockerHost string) bool {
 }
 
 // ResolveDockerOptions resolves Docker and sandbox isolation options for spawned runner containers.
-// Isolated per-job DinD is enabled by default whenever neither an external RunnerDockerHost nor
-// explicit host docker.sock mounting is configured, eliminating port collisions and host socket exposure.
+// Isolated per-job DinD is enabled by default whenever neither an explicit DockerMode, external
+// RunnerDockerHost, nor explicit host docker.sock mounting is configured.
 func ResolveDockerOptions(cfg Config) orchestrator.DockerOptions {
 	mountSock := cfg.MountDockerSocket
 	isolatedDinD := cfg.IsolatedDinD
-	if strings.TrimSpace(cfg.RunnerDockerHost) == "" {
-		if mountSock {
-			isolatedDinD = false
-		} else if !cfg.IsolatedDinDSet {
-			isolatedDinD = true
-		}
-	} else {
+	switch strings.ToLower(strings.TrimSpace(cfg.DockerMode)) {
+	case "host":
+		mountSock = true
 		isolatedDinD = false
+	case "dind":
+		mountSock = false
+		isolatedDinD = strings.TrimSpace(cfg.RunnerDockerHost) == ""
+	case "none":
+		mountSock = false
+		isolatedDinD = false
+	default:
+		if strings.TrimSpace(cfg.RunnerDockerHost) == "" {
+			if mountSock {
+				isolatedDinD = false
+			} else if !cfg.IsolatedDinDSet {
+				isolatedDinD = true
+			}
+		} else {
+			isolatedDinD = false
+		}
 	}
 
 	gid := strings.TrimSpace(cfg.RunnerDockerGID)
@@ -332,10 +388,12 @@ func ResolveDockerOptions(cfg Config) orchestrator.DockerOptions {
 		SandboxRuntime:    sandboxRT,
 		IsolatedDinD:      isolatedDinD,
 		DinDImage:         dindImg,
-		CacheEnabled:      cfg.CacheEnabled,
-		CacheMaxGB:        cfg.CacheMaxGB,
-		MaxDownloadMbps:   cfg.MaxDownloadMbps,
-		MaxUploadMbps:     cfg.MaxUploadMbps,
+		CacheEnabled:       cfg.CacheEnabled,
+		CacheMaxGB:         cfg.CacheMaxGB,
+		CacheDir:           cfg.CacheDir,
+		CacheDiskHighWater: cfg.CacheDiskHighWater,
+		MaxDownloadMbps:    cfg.MaxDownloadMbps,
+		MaxUploadMbps:      cfg.MaxUploadMbps,
 	}
 }
 

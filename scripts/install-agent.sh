@@ -10,8 +10,15 @@ RUNTIME_SET="false"
 SANDBOX="${RUNWAY_AGENT_SANDBOX:-auto}"
 SANDBOX_SET="false"
 DOCKER_SOCKET="${RUNWAY_AGENT_DOCKER_SOCKET:-/var/run/docker.sock}"
+DOCKER_MODE="${RUNWAY_AGENT_DOCKER_MODE:-}"
+MOUNT_DOCKER_SOCKET="${RUNWAY_AGENT_MOUNT_DOCKER_SOCKET:-false}"
+RUNNER_DOCKER_HOST="${RUNWAY_AGENT_RUNNER_DOCKER_HOST:-}"
 RUNNER_DNS="${RUNWAY_AGENT_RUNNER_DNS:-}"
 ISOLATED_DIND="${RUNWAY_AGENT_ISOLATED_DIND:-true}"
+CACHE_DIR="${RUNWAY_AGENT_CACHE_DIR:-}"
+CACHE_MAX_GB="${RUNWAY_AGENT_CACHE_MAX_GB:-20}"
+CACHE_GC_INTERVAL="${RUNWAY_AGENT_CACHE_GC_INTERVAL:-5m}"
+CACHE_DISK_HIGH_WATER="${RUNWAY_AGENT_CACHE_DISK_HIGH_WATER:-80}"
 WITH_GVISOR="false"
 CONCURRENCY="${RUNWAY_AGENT_CONCURRENCY:-2}"
 LABELS="${RUNWAY_AGENT_LABELS:-}"
@@ -39,8 +46,16 @@ Options:
   --install-gvisor      Alias for --with-gvisor
   --runtime <mode>      auto | native | docker (default: auto, or docker with --with-gvisor)
   --sandbox <mode>      auto | gvisor | runsc | runc (default: auto, or gvisor with --with-gvisor)
+  --docker-mode <mode>  dind | host | none (default: dind; host mounts /var/run/docker.sock directly)
+  --mount-docker-socket Mount host /var/run/docker.sock directly into runner containers
+  --runner-docker-host  External DOCKER_HOST URL injected into runner containers
   --no-isolated-dind    Disable per-job isolated DinD sidecars
   --docker-socket <p>   Docker socket or tcp:// endpoint (default: /var/run/docker.sock)
+  --cache-dir <path>    Host filesystem path for direct bind-mounted caches (e.g. /mnt/data/runway-cache)
+  --cache-max-gb <n>    Max cache budget in GB before scheduled LRU eviction (default: 20)
+  --cache-gc-interval   Scheduled cache GC & orphan reap interval (default: 5m, 0 to disable)
+  --cache-disk-high-water <pct>
+                        Disk usage % threshold triggering automatic LRU eviction (default: 80)
   --runner-dns <a,b>    Comma-separated DNS servers (default for gVisor: 1.1.1.1,8.8.8.8)
   --concurrency <n>     Max concurrent jobs (default: 2)
   --labels <a,b>        Comma-separated host labels
@@ -58,10 +73,21 @@ while [ "$#" -gt 0 ]; do
     --token)            TOKEN="${2:-}"; shift 2 ;;
     --runtime)          RUNTIME="${2:-}"; RUNTIME_SET="true"; shift 2 ;;
     --sandbox)          SANDBOX="${2:-}"; SANDBOX_SET="true"; shift 2 ;;
+    --docker-mode)      DOCKER_MODE="${2:-}"; shift 2 ;;
+    --mount-docker-socket)
+                        MOUNT_DOCKER_SOCKET="true"; shift ;;
+    --runner-docker-host)
+                        RUNNER_DOCKER_HOST="${2:-}"; shift 2 ;;
     --no-isolated-dind) ISOLATED_DIND="false"; shift ;;
     --with-gvisor|--install-gvisor)
                         WITH_GVISOR="true"; shift ;;
     --docker-socket)    DOCKER_SOCKET="${2:-}"; shift 2 ;;
+    --cache-dir)        CACHE_DIR="${2:-}"; shift 2 ;;
+    --cache-max-gb)     CACHE_MAX_GB="${2:-}"; shift 2 ;;
+    --cache-gc-interval)
+                        CACHE_GC_INTERVAL="${2:-}"; shift 2 ;;
+    --cache-disk-high-water)
+                        CACHE_DISK_HIGH_WATER="${2:-}"; shift 2 ;;
     --runner-dns)       RUNNER_DNS="${2:-}"; shift 2 ;;
     --concurrency)      CONCURRENCY="${2:-}"; shift 2 ;;
     --labels)           LABELS="${2:-}"; shift 2 ;;
@@ -205,6 +231,12 @@ fi
 
 mkdir -p "${BIN_DIR}" "${CONF_DIR}" "${WORK_DIR}" "${LOG_DIR}"
 chmod 750 "${WORK_DIR}" "${LOG_DIR}"
+READ_WRITE_PATHS="${BIN_DIR} ${WORK_DIR} ${LOG_DIR}"
+if [ -n "${CACHE_DIR}" ]; then
+  mkdir -p "${CACHE_DIR}"
+  chmod 755 "${CACHE_DIR}"
+  READ_WRITE_PATHS="${READ_WRITE_PATHS} ${CACHE_DIR}"
+fi
 tar -xzf "${TMP_DIR}/${ASSET_NAME}" -C "${TMP_DIR}"
 install -m 0755 "${TMP_DIR}/runway-agent" "${BIN_PATH}"
 
@@ -214,11 +246,18 @@ RUNWAY_AGENT_SERVER=${SERVER}
 RUNWAY_AGENT_TOKEN=${TOKEN}
 RUNWAY_AGENT_RUNTIME=${RUNTIME}
 RUNWAY_AGENT_SANDBOX=${SANDBOX}
+RUNWAY_AGENT_DOCKER_MODE=${DOCKER_MODE}
+RUNWAY_AGENT_MOUNT_DOCKER_SOCKET=${MOUNT_DOCKER_SOCKET}
+RUNWAY_AGENT_RUNNER_DOCKER_HOST=${RUNNER_DOCKER_HOST}
 RUNWAY_AGENT_ISOLATED_DIND=${ISOLATED_DIND}
 RUNWAY_AGENT_DOCKER_SOCKET=${DOCKER_SOCKET}
 RUNWAY_AGENT_RUNNER_DNS=${RUNNER_DNS}
 RUNWAY_AGENT_WORK_DIR=${WORK_DIR}
 RUNWAY_AGENT_LOG_DIR=${LOG_DIR}
+RUNWAY_AGENT_CACHE_DIR=${CACHE_DIR}
+RUNWAY_AGENT_CACHE_MAX_GB=${CACHE_MAX_GB}
+RUNWAY_AGENT_CACHE_GC_INTERVAL=${CACHE_GC_INTERVAL}
+RUNWAY_AGENT_CACHE_DISK_HIGH_WATER=${CACHE_DISK_HIGH_WATER}
 RUNWAY_AGENT_CONCURRENCY=${CONCURRENCY}
 RUNWAY_AGENT_LABELS=${LABELS}
 RUNWAY_AGENT_AUTO_UPDATE=${AUTO_UPDATE}
@@ -244,7 +283,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full
 ProtectHome=read-only
-ReadWritePaths=${BIN_DIR} ${WORK_DIR} ${LOG_DIR}
+ReadWritePaths=${READ_WRITE_PATHS}
 
 [Install]
 WantedBy=multi-user.target

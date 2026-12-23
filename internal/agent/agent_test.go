@@ -432,3 +432,96 @@ func TestDockerExecutorInspectCacheBackgroundRefresh(t *testing.T) {
 		t.Fatalf("expected 1 /system/df call, got %d", dfCalls.Load())
 	}
 }
+
+type stubBudgetExecutor struct {
+	stubPrunerExecutor
+	report CachePruneReport
+	calls  atomic.Int32
+}
+
+func (s *stubBudgetExecutor) EnforceCacheBudget(_ context.Context, _ int, _ int) (CachePruneReport, error) {
+	s.calls.Add(1)
+	return s.report, nil
+}
+
+func TestResolveDockerOptionsModesAndCacheEnv(t *testing.T) {
+	t.Setenv("RUNWAY_AGENT_DOCKER_MODE", "host")
+	t.Setenv("RUNWAY_AGENT_CACHE_DIR", "/mnt/data/runway-cache")
+	t.Setenv("RUNWAY_AGENT_CACHE_MAX_GB", "64")
+	t.Setenv("RUNWAY_AGENT_CACHE_GC_INTERVAL", "2m")
+	t.Setenv("RUNWAY_AGENT_CACHE_DISK_HIGH_WATER", "85")
+
+	cfg := DefaultConfig("1.0.0")
+	if err := cfg.ApplyEnvAndFile(""); err != nil {
+		t.Fatalf("ApplyEnvAndFile failed: %v", err)
+	}
+	if err := cfg.NormalizeAndValidate(false); err != nil {
+		t.Fatalf("NormalizeAndValidate failed: %v", err)
+	}
+	if cfg.DockerMode != "host" || cfg.CacheDir != "/mnt/data/runway-cache" || cfg.CacheMaxGB != 64 || cfg.CacheGCInterval != 2*time.Minute || cfg.CacheDiskHighWater != 85 {
+		t.Fatalf("unexpected parsed config: %+v", cfg)
+	}
+	optsHost := ResolveDockerOptions(cfg)
+	if !optsHost.MountDockerSocket || optsHost.IsolatedDinD || optsHost.CacheDir != "/mnt/data/runway-cache" || optsHost.CacheDiskHighWater != 85 {
+		t.Fatalf("unexpected host mode options: %+v", optsHost)
+	}
+
+	cfg.DockerMode = "dind"
+	optsDinD := ResolveDockerOptions(cfg)
+	if optsDinD.MountDockerSocket || !optsDinD.IsolatedDinD {
+		t.Fatalf("unexpected dind mode options: %+v", optsDinD)
+	}
+
+	cfg.DockerMode = "none"
+	optsNone := ResolveDockerOptions(cfg)
+	if optsNone.MountDockerSocket || optsNone.IsolatedDinD {
+		t.Fatalf("unexpected none mode options: %+v", optsNone)
+	}
+}
+
+func TestAgentScheduledCacheGCLoopReportsAutoLRU(t *testing.T) {
+	reported := make(chan domain.AgentCachePruneResult, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/agent/cache-pruned" {
+			var res domain.AgentCachePruneResult
+			_ = json.NewDecoder(r.Body).Decode(&res)
+			reported <- res
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	cfg := DefaultConfig("1.0.0")
+	cfg.ServerURL = ts.URL
+	cfg.Token = "rwa_test"
+	cfg.CacheEnabled = true
+	cfg.CacheMaxGB = 10
+	cfg.CacheDiskHighWater = 80
+
+	exec := &stubBudgetExecutor{
+		report: CachePruneReport{Scope: "auto_lru", FreedMB: 512, VolumesRemoved: 3},
+	}
+	ag := &Agent{
+		cfg:      cfg,
+		log:      zap.NewNop(),
+		client:   NewClient(cfg.ServerURL, cfg.Token, cfg.Version),
+		executor: exec,
+	}
+
+	ag.runCacheGCStep(context.Background())
+
+	select {
+	case res := <-reported:
+		if res.Scope != "auto_lru" || res.FreedMB != 512 || res.VolumesRemoved != 3 {
+			t.Fatalf("unexpected auto_lru prune report: %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for auto_lru cache-pruned report")
+	}
+	if ag.lastPruneAt == nil || ag.lastPruneFreedMB != 512 {
+		t.Fatalf("expected lastPruneAt and lastPruneFreedMB updated, got at=%v freed=%d", ag.lastPruneAt, ag.lastPruneFreedMB)
+	}
+}

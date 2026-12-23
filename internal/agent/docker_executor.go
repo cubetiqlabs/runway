@@ -130,6 +130,35 @@ func (e *DockerExecutor) PruneCache(ctx context.Context, scope string) (CachePru
 	}, nil
 }
 
+func (e *DockerExecutor) EnforceCacheBudget(ctx context.Context, maxGB int, diskHighWaterPct int) (CachePruneReport, error) {
+	opts := orchestrator.CacheBudgetOptions{
+		DiskHighWaterPct: float64(diskHighWaterPct),
+	}
+	if maxGB > 0 {
+		opts.MaxBytes = int64(maxGB) << 30
+	}
+	res, err := e.prov.EnforceCacheBudget(ctx, opts)
+	if res.FreedMB > 0 || res.VolumesRemoved > 0 || res.ImagesRemoved > 0 {
+		e.usageMu.Lock()
+		e.cachedUsageAt = time.Time{}
+		e.usageMu.Unlock()
+		e.TriggerCacheRefresh()
+	}
+	if err != nil {
+		return CachePruneReport{Scope: "auto_lru"}, err
+	}
+	return CachePruneReport{
+		Scope:          res.Scope,
+		FreedMB:        res.FreedMB,
+		VolumesRemoved: res.VolumesRemoved,
+		ImagesRemoved:  res.ImagesRemoved,
+	}, nil
+}
+
+func (e *DockerExecutor) ReapOrphans(ctx context.Context) int {
+	return e.prov.ReapOrphanedContainers(ctx)
+}
+
 func (e *DockerExecutor) PrewarmImages(ctx context.Context, images []string) {
 	e.prov.PrewarmImages(ctx, images)
 }
