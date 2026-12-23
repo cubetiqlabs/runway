@@ -40,7 +40,7 @@ func (m *MetricsCollector) fillPlatformMetrics(snap *domain.AgentMetricsSnapshot
 		snap.HostUptimeSec = int64(r / 1000)
 	}
 
-	target := m.workDir
+	target := m.diskPath()
 	if target == "" {
 		target = `C:\`
 	}

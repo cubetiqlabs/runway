@@ -95,8 +95,10 @@ func NewOrchestrator(
 			SandboxRuntime:    cfg.SandboxRuntime,
 			IsolatedDinD:      cfg.RunnerIsolatedDinD,
 			DinDImage:         cfg.DinDImage,
-			CacheEnabled:      cfg.CacheEnabled,
-			CacheMaxGB:        cfg.CacheMaxGB,
+			CacheEnabled:       cfg.CacheEnabled,
+			CacheMaxGB:         cfg.CacheMaxGB,
+			CacheDir:           cfg.CacheDir,
+			CacheDiskHighWater: cfg.CacheDiskHighWater,
 		}),
 	}
 	if agentRepo != nil {

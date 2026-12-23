@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/cubetiqlabs/runway/internal/agent"
 	"github.com/cubetiqlabs/runway/internal/logger"
@@ -56,6 +57,7 @@ func runWorker(args []string) int {
 	rt := fs.String("runtime", "", "Execution runtime: auto, native, or docker")
 	sandbox := fs.String("sandbox", "", "OCI sandbox runtime for Docker runners: auto, gvisor (runsc), or runc")
 	dockerSock := fs.String("docker-socket", "", "Docker socket path or tcp:// endpoint")
+	dockerMode := fs.String("docker-mode", "", "Docker execution mode for runners: dind, host, or none")
 	isolatedDinD := fs.Bool("isolated-dind", false, "Run an isolated per-job DinD sidecar to avoid port conflicts (default: true)")
 	noIsolatedDinD := fs.Bool("no-isolated-dind", false, "Disable isolated per-job DinD sidecars")
 	dindImage := fs.String("dind-image", "", "Docker-in-Docker sidecar image (default: docker:dind)")
@@ -73,6 +75,10 @@ func runWorker(args []string) int {
 	updateRepo := fs.String("update-repo", "", "GitHub repository for self-updates (owner/repo)")
 	noAutoUpdate := fs.Bool("no-auto-update", false, "Disable automatic background self-updates")
 	noCache := fs.Bool("no-cache", false, "Disable persistent build caches on this agent")
+	cacheDir := fs.String("cache-dir", "", "Host filesystem directory for direct bind-mounted caches (e.g. /mnt/data/runway-cache)")
+	cacheMaxGB := fs.Int("cache-max-gb", -1, "Maximum cache budget in GB before scheduled LRU eviction (default: 20, 0=unlimited)")
+	cacheGCInterval := fs.String("cache-gc-interval", "", "Scheduled cache GC & orphan reap interval (e.g. 5m, 0 to disable)")
+	cacheDiskHighWater := fs.Int("cache-disk-high-water", -1, "Disk usage % threshold triggering automatic LRU eviction (default: 80, 0=disable)")
 	noPrewarm := fs.Bool("no-prewarm-images", false, "Disable background runner container image prewarming")
 	logLevel := fs.String("log-level", "info", "Log level (debug, info, warn, error)")
 	logFormat := fs.String("log-format", "console", "Log format (console or json)")
@@ -98,6 +104,9 @@ func runWorker(args []string) int {
 	}
 	if *dockerSock != "" {
 		cfg.DockerSocket = *dockerSock
+	}
+	if *dockerMode != "" {
+		cfg.DockerMode = *dockerMode
 	}
 	if *isolatedDinD {
 		cfg.IsolatedDinD = true
@@ -164,6 +173,23 @@ func runWorker(args []string) int {
 	if *noCache {
 		cfg.CacheEnabled = false
 	}
+	if *cacheDir != "" {
+		cfg.CacheDir = *cacheDir
+	}
+	if *cacheMaxGB >= 0 {
+		cfg.CacheMaxGB = *cacheMaxGB
+	}
+	if *cacheGCInterval != "" {
+		if d, err := parseDurationFlag(*cacheGCInterval); err == nil && d >= 0 {
+			cfg.CacheGCInterval = d
+		} else {
+			fmt.Fprintf(os.Stderr, "configuration error: invalid --cache-gc-interval %q\n", *cacheGCInterval)
+			return 1
+		}
+	}
+	if *cacheDiskHighWater >= 0 {
+		cfg.CacheDiskHighWater = *cacheDiskHighWater
+	}
 	if *noPrewarm {
 		cfg.PrewarmImages = false
 	}
@@ -192,6 +218,13 @@ func runWorker(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func parseDurationFlag(raw string) (time.Duration, error) {
+	if raw == "0" {
+		return 0, nil
+	}
+	return time.ParseDuration(raw)
 }
 
 func runLogs(args []string) int {
@@ -269,6 +302,7 @@ Flags (run):
   --runtime <mode>           auto | native | docker (RUNWAY_AGENT_RUNTIME)
   --sandbox <mode>           OCI sandbox runtime: auto | gvisor | runsc | runc (RUNWAY_AGENT_SANDBOX)
   --docker-socket <addr>     Docker socket or tcp:// endpoint (RUNWAY_AGENT_DOCKER_SOCKET)
+  --docker-mode <mode>       dind | host | none (RUNWAY_AGENT_DOCKER_MODE)
   --isolated-dind            Per-job isolated DinD sidecar & network (default: true)
   --no-isolated-dind         Disable isolated DinD sidecars
   --dind-image <image>       DinD sidecar image (default: docker:dind)
@@ -283,6 +317,10 @@ Flags (run):
   --concurrency <n>          Max concurrent runner jobs (RUNWAY_AGENT_CONCURRENCY)
   --labels <a,b>             Extra comma-separated labels (RUNWAY_AGENT_LABELS)
   --no-cache                 Disable persistent build caches on this host
+  --cache-dir <path>         Host directory for direct bind-mounted caches (RUNWAY_AGENT_CACHE_DIR)
+  --cache-max-gb <n>         Max cache size in GB before LRU eviction (RUNWAY_AGENT_CACHE_MAX_GB)
+  --cache-gc-interval <dur>  Scheduled cache GC interval, e.g. 5m (RUNWAY_AGENT_CACHE_GC_INTERVAL)
+  --cache-disk-high-water <n> Disk usage %% triggering LRU eviction (RUNWAY_AGENT_CACHE_DISK_HIGH_WATER)
   --no-prewarm-images        Disable background container image prewarming
   --no-auto-update           Disable background auto-updates
   --config <path>            Optional env config file

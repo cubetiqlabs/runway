@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ import (
 
 type NativeExecutor struct {
 	workDir       string
+	cacheDir      string
 	runnerVersion string
 	cacheEnabled  bool
 	httpClient    *http.Client
@@ -45,6 +47,17 @@ func NewNativeExecutor(workDir, runnerVersion string, cacheEnabled bool) *Native
 	}
 }
 
+func (e *NativeExecutor) SetCacheDir(dir string) {
+	e.cacheDir = strings.TrimSpace(dir)
+}
+
+func (e *NativeExecutor) cacheRootBase() string {
+	if strings.TrimSpace(e.cacheDir) != "" {
+		return e.cacheDir
+	}
+	return e.workDir
+}
+
 func (e *NativeExecutor) CacheStats() (hits, misses int64) {
 	if e.cache == nil {
 		return 0, 0
@@ -53,8 +66,9 @@ func (e *NativeExecutor) CacheStats() (hits, misses int64) {
 }
 
 func (e *NativeExecutor) InspectCache(_ context.Context) CacheUsageReport {
+	base := e.cacheRootBase()
 	vols := 0
-	for _, root := range []string{filepath.Join(e.workDir, "build-cache"), filepath.Join(e.workDir, "repo-cache")} {
+	for _, root := range []string{filepath.Join(base, "build-cache"), filepath.Join(base, "repo-cache")} {
 		if entries, err := os.ReadDir(root); err == nil {
 			for _, ent := range entries {
 				if ent.IsDir() {
@@ -69,6 +83,7 @@ func (e *NativeExecutor) InspectCache(_ context.Context) CacheUsageReport {
 }
 
 func (e *NativeExecutor) PruneCache(_ context.Context, scope string) (CachePruneReport, error) {
+	base := e.cacheRootBase()
 	norm := orchestrator.NormalizeCachePruneScope(scope)
 	if norm == "" {
 		return CachePruneReport{Scope: scope}, fmt.Errorf("%w: invalid prune cache scope %q", domain.ErrValidation, scope)
@@ -76,10 +91,10 @@ func (e *NativeExecutor) PruneCache(_ context.Context, scope string) (CachePrune
 	report := CachePruneReport{Scope: norm}
 	pruneRoots := make([]string, 0, 2)
 	if norm == "all" || norm == "build_cache" {
-		pruneRoots = append(pruneRoots, filepath.Join(e.workDir, "build-cache"))
+		pruneRoots = append(pruneRoots, filepath.Join(base, "build-cache"))
 	}
 	if norm == "all" || norm == "repo_cache" {
-		pruneRoots = append(pruneRoots, filepath.Join(e.workDir, "repo-cache"))
+		pruneRoots = append(pruneRoots, filepath.Join(base, "repo-cache"))
 	}
 	if len(pruneRoots) == 0 {
 		return report, nil
@@ -107,6 +122,58 @@ func (e *NativeExecutor) PruneCache(_ context.Context, scope string) (CachePrune
 		}
 	}
 	report.FreedMB = freedBytes / (1024 * 1024)
+	return report, nil
+}
+
+func (e *NativeExecutor) EnforceCacheBudget(_ context.Context, maxGB int, _ int) (CachePruneReport, error) {
+	report := CachePruneReport{Scope: "auto_lru"}
+	if maxGB <= 0 {
+		return report, nil
+	}
+	maxBytes := int64(maxGB) << 30
+	base := e.cacheRootBase()
+	type entry struct {
+		path     string
+		size     int64
+		lastUsed time.Time
+	}
+	var items []entry
+	var total int64
+	for _, root := range []string{filepath.Join(base, "repo-cache"), filepath.Join(base, "build-cache")} {
+		dirEntries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, ent := range dirEntries {
+			if !ent.IsDir() {
+				continue
+			}
+			p := filepath.Join(root, ent.Name())
+			sz := dirBytes(p)
+			total += sz
+			items = append(items, entry{path: p, size: sz, lastUsed: orchestrator.HostEntryLastUsed(p)})
+		}
+	}
+	if total <= maxBytes {
+		return report, nil
+	}
+	target := maxBytes * 80 / 100
+	need := total - target
+	sort.Slice(items, func(i, j int) bool { return items[i].lastUsed.Before(items[j].lastUsed) })
+	var freed int64
+	for _, it := range items {
+		if freed >= need {
+			break
+		}
+		if err := os.RemoveAll(it.path); err == nil {
+			freed += it.size
+			report.VolumesRemoved++
+			if e.cache != nil {
+				e.cache.ForgetVolume(it.path)
+			}
+		}
+	}
+	report.FreedMB = freed / (1024 * 1024)
 	return report, nil
 }
 
@@ -160,7 +227,7 @@ func (e *NativeExecutor) ExecuteWithLogs(ctx context.Context, task *TaskPayload,
 	if e.cacheEnabled && task.CacheEnabled && !task.IsForkPR && strings.ToLower(strings.TrimSpace(task.CacheScope)) != "none" && e.cache != nil {
 		scopeKey := e.cache.ScopeKey(task.PoolSlug, task.RepoFullName, task.CacheScope)
 		if scopeKey != "" {
-			cacheRoot := filepath.Join(e.workDir, "build-cache", scopeKey)
+			cacheRoot := filepath.Join(e.cacheRootBase(), "build-cache", scopeKey)
 			_, statErr := os.Stat(cacheRoot)
 			existed := statErr == nil
 			if mkErr := os.MkdirAll(cacheRoot, 0o755); mkErr == nil {
@@ -189,7 +256,7 @@ func (e *NativeExecutor) ExecuteWithLogs(ctx context.Context, task *TaskPayload,
 				if repoName != "" {
 					slotName, slotIdx := e.cache.AcquireRepoCacheSlot(repoKey)
 					defer e.cache.ReleaseRepoCacheSlot(slotName)
-					repoCacheDir := filepath.Join(e.workDir, "repo-cache", repoKey, fmt.Sprintf("slot-%d", slotIdx))
+					repoCacheDir := filepath.Join(e.cacheRootBase(), "repo-cache", repoKey, fmt.Sprintf("slot-%d", slotIdx))
 					_, statErr := os.Stat(repoCacheDir)
 					existed := statErr == nil
 					if mkErr := os.MkdirAll(repoCacheDir, 0o755); mkErr == nil {

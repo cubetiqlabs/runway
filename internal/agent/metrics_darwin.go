@@ -93,7 +93,7 @@ func (m *MetricsCollector) fillPlatformMetrics(snap *domain.AgentMetricsSnapshot
 	}
 
 	var st syscall.Statfs_t
-	target := m.workDir
+	target := m.diskPath()
 	if target == "" {
 		target = "/"
 	}

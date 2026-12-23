@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // CacheManager manages scoped persistent build caches, exclusive per-job toolcache slots,
@@ -33,6 +34,7 @@ type CacheManager struct {
 	}
 	knownVolumes  map[string]bool
 	healedVolumes map[string]bool
+	lastUsed      map[string]time.Time
 
 	hits   atomic.Int64
 	misses atomic.Int64
@@ -57,6 +59,7 @@ func NewCacheManager() *CacheManager {
 		}),
 		knownVolumes:  make(map[string]bool),
 		healedVolumes: make(map[string]bool),
+		lastUsed:      make(map[string]time.Time),
 	}
 }
 
@@ -88,6 +91,33 @@ func (c *CacheManager) BuildCacheVolumeName(scopeKey string) string {
 	return "runway-cache-" + scopeKey
 }
 
+func (c *CacheManager) GitObjectsVolumeName(repoKey string) string {
+	return "runway-gitobj-" + repoKey
+}
+
+// TouchVolume records the current UTC time as the last-used timestamp for a cache entry.
+func (c *CacheManager) TouchVolume(volName string) {
+	if volName == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.lastUsed == nil {
+		c.lastUsed = make(map[string]time.Time)
+	}
+	c.lastUsed[volName] = time.Now().UTC()
+	c.mu.Unlock()
+}
+
+// LastUsed returns the recorded last-used timestamp for a cache entry, or zero if unknown.
+func (c *CacheManager) LastUsed(volName string) time.Time {
+	if volName == "" {
+		return time.Time{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastUsed[volName]
+}
+
 // TrackVolumeHitMiss records whether a cache volume was already provisioned on this host.
 func (c *CacheManager) TrackVolumeHitMiss(volName string, existed bool) {
 	c.mu.Lock()
@@ -98,6 +128,10 @@ func (c *CacheManager) TrackVolumeHitMiss(volName string, existed bool) {
 		c.misses.Add(1)
 	}
 	c.knownVolumes[volName] = true
+	if c.lastUsed == nil {
+		c.lastUsed = make(map[string]time.Time)
+	}
+	c.lastUsed[volName] = time.Now().UTC()
 }
 
 func (c *CacheManager) IsVolumeHealed(volName string) bool {
@@ -185,6 +219,10 @@ func (c *CacheManager) AcquireDinDCacheSlot(scopeKey string) (volName string, sl
 		scopeKey string
 		slot     int
 	}{scopeKey: scopeKey, slot: slot}
+	if c.lastUsed == nil {
+		c.lastUsed = make(map[string]time.Time)
+	}
+	c.lastUsed[volName] = time.Now().UTC()
 	return volName, slot
 }
 
@@ -195,6 +233,10 @@ func (c *CacheManager) ReleaseDinDCacheSlot(volName string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.lastUsed == nil {
+		c.lastUsed = make(map[string]time.Time)
+	}
+	c.lastUsed[volName] = time.Now().UTC()
 	info, ok := c.dindVolIndex[volName]
 	if !ok {
 		return
@@ -236,6 +278,10 @@ func (c *CacheManager) AcquireRepoCacheSlot(repoKey string) (volName string, slo
 		repoKey string
 		slot    int
 	}{repoKey: repoKey, slot: slot}
+	if c.lastUsed == nil {
+		c.lastUsed = make(map[string]time.Time)
+	}
+	c.lastUsed[volName] = time.Now().UTC()
 	return volName, slot
 }
 
@@ -246,6 +292,10 @@ func (c *CacheManager) ReleaseRepoCacheSlot(volName string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.lastUsed == nil {
+		c.lastUsed = make(map[string]time.Time)
+	}
+	c.lastUsed[volName] = time.Now().UTC()
 	info, ok := c.repoVolIndex[volName]
 	if !ok {
 		return
@@ -307,6 +357,70 @@ func PrepareCachedGitDir(dir string) {
 	}
 }
 
+// SyncRepoPacksToSharedStore zero-copy hardlinks Git pack/idx files from a repo slot workspace
+// into the shared per-repository object store so concurrent slots share immutable objects without
+// duplicating disk usage or copying credentials/config.
+func SyncRepoPacksToSharedStore(repoWorkDir, sharedObjDir string) {
+	if strings.TrimSpace(repoWorkDir) == "" || strings.TrimSpace(sharedObjDir) == "" {
+		return
+	}
+	srcPackDir := filepath.Join(repoWorkDir, ".git", "objects", "pack")
+	entries, err := os.ReadDir(srcPackDir)
+	if err != nil {
+		return
+	}
+	dstPackDir := filepath.Join(sharedObjDir, "objects", "pack")
+	dstInfoDir := filepath.Join(sharedObjDir, "objects", "info")
+	_ = os.MkdirAll(dstPackDir, 0o777)
+	_ = os.MkdirAll(dstInfoDir, 0o777)
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".pack") && !strings.HasSuffix(name, ".idx") {
+			continue
+		}
+		src := filepath.Join(srcPackDir, name)
+		dst := filepath.Join(dstPackDir, name)
+		if err := os.Link(src, dst); err != nil && !os.IsExist(err) {
+			continue
+		}
+	}
+}
+
+const hostLastUsedMarker = ".runway-last-used"
+
+// TouchHostMarker updates the LRU timestamp marker inside a host cache directory.
+func TouchHostMarker(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	now := time.Now().UTC()
+	marker := filepath.Join(dir, hostLastUsedMarker)
+	if _, err := os.Stat(marker); err != nil {
+		if f, cErr := os.OpenFile(marker, os.O_CREATE|os.O_WRONLY, 0o666); cErr == nil {
+			_ = f.Close()
+		}
+	}
+	_ = os.Chtimes(marker, now, now)
+	_ = os.Chtimes(dir, now, now)
+}
+
+// HostEntryLastUsed returns the best available LRU timestamp for a host cache directory.
+func HostEntryLastUsed(dir string) time.Time {
+	if strings.TrimSpace(dir) == "" {
+		return time.Time{}
+	}
+	if info, err := os.Stat(filepath.Join(dir, hostLastUsedMarker)); err == nil {
+		return info.ModTime().UTC()
+	}
+	if info, err := os.Stat(dir); err == nil {
+		return info.ModTime().UTC()
+	}
+	return time.Time{}
+}
+
 // ForgetVolume removes cached host presence and permission healing state when a volume is deleted.
 func (c *CacheManager) ForgetVolume(volName string) {
 	if volName == "" {
@@ -315,6 +429,7 @@ func (c *CacheManager) ForgetVolume(volName string) {
 	c.mu.Lock()
 	delete(c.knownVolumes, volName)
 	delete(c.healedVolumes, volName)
+	delete(c.lastUsed, volName)
 	c.mu.Unlock()
 }
 

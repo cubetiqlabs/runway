@@ -48,7 +48,17 @@ func (r *drainAgentRepo) ListByStatus(context.Context, domain.AgentStatus) ([]do
 	return nil, nil
 }
 func (r *drainAgentRepo) CountOnline(context.Context) (int, error)                { return 1, nil }
-func (r *drainAgentRepo) UpdateHeartbeat(context.Context, *domain.Agent) error    { return nil }
+func (r *drainAgentRepo) UpdateHeartbeat(_ context.Context, agent *domain.Agent) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ag, ok := r.agents[agent.ID]; ok {
+		ag.ActiveJobs = agent.ActiveJobs
+		if len(agent.Metrics) > 0 {
+			ag.Metrics = append([]byte(nil), agent.Metrics...)
+		}
+	}
+	return nil
+}
 func (r *drainAgentRepo) UpdateStatus(_ context.Context, id uuid.UUID, status domain.AgentStatus) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -284,6 +294,44 @@ func TestAgentCachePruneLifecycle(t *testing.T) {
 	}
 	if hbAfter.PruneCache != nil {
 		t.Fatalf("expected pending prune command cleared after ReportCachePruned, got %+v", hbAfter.PruneCache)
+	}
+
+	// Preserve previous LastCachePruneAt when a restarted agent sends nil.
+	pruneAt := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
+	_, err = agentSvc.Heartbeat(ctx, updated, AgentHeartbeatInput{
+		Metrics: &domain.AgentMetricsSnapshot{
+			CacheSizeMB:           64,
+			LastCachePruneAt:      &pruneAt,
+			LastCachePruneFreedMB: 256,
+			CollectedAt:           time.Now().UTC(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Heartbeat with LastCachePruneAt failed: %v", err)
+	}
+	reloaded, err := agentRepo.GetByID(ctx, updated.ID)
+	if err != nil {
+		t.Fatalf("GetByID failed: %v", err)
+	}
+	_, err = agentSvc.Heartbeat(ctx, reloaded, AgentHeartbeatInput{
+		Metrics: &domain.AgentMetricsSnapshot{
+			CacheSizeMB: 32,
+			CollectedAt: time.Now().UTC(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Heartbeat after restart failed: %v", err)
+	}
+	afterRestart, err := agentRepo.GetByID(ctx, updated.ID)
+	if err != nil {
+		t.Fatalf("GetByID after restart failed: %v", err)
+	}
+	var snap domain.AgentMetricsSnapshot
+	if err := json.Unmarshal(afterRestart.Metrics, &snap); err != nil {
+		t.Fatalf("unmarshal metrics failed: %v", err)
+	}
+	if snap.LastCachePruneAt == nil || !snap.LastCachePruneAt.Equal(pruneAt) || snap.LastCachePruneFreedMB != 256 {
+		t.Fatalf("expected LastCachePruneAt=%s and FreedMB=256 preserved across restart, got %+v", pruneAt, snap)
 	}
 }
 

@@ -34,6 +34,14 @@ type CachePruner interface {
 	PruneCache(ctx context.Context, scope string) (CachePruneReport, error)
 }
 
+type CacheBudgetEnforcer interface {
+	EnforceCacheBudget(ctx context.Context, maxGB int, diskHighWaterPct int) (CachePruneReport, error)
+}
+
+type OrphanReaper interface {
+	ReapOrphans(ctx context.Context) int
+}
+
 type Agent struct {
 	cfg        Config
 	log        *zap.Logger
@@ -96,7 +104,9 @@ func New(cfg Config, log *zap.Logger) *Agent {
 		execImpl = dockerExec
 		effectiveRT = "docker"
 	} else {
-		execImpl = NewNativeExecutor(cfg.WorkDir, cfg.RunnerVersion, cfg.CacheEnabled)
+		nativeExec := NewNativeExecutor(cfg.WorkDir, cfg.RunnerVersion, cfg.CacheEnabled)
+		nativeExec.SetCacheDir(cfg.CacheDir)
+		execImpl = nativeExec
 	}
 
 	return &Agent{
@@ -105,7 +115,7 @@ func New(cfg Config, log *zap.Logger) *Agent {
 		client:          client,
 		executor:        execImpl,
 		updater:         NewUpdater(cfg.UpdateRepo),
-		metrics:         NewMetricsCollector(cfg.WorkDir),
+		metrics:         NewMetricsCollectorWithCacheDir(cfg.WorkDir, cfg.CacheDir),
 		runtime:         effectiveRT,
 		hostname:        hostname,
 		dockerOpts:      dockerOpts,
@@ -123,7 +133,12 @@ func (a *Agent) Run(ctx context.Context) error {
 		zap.String("arch", NormalizeArch()),
 		zap.String("runtime", a.runtime),
 		zap.String("sandbox_runtime", a.dockerOpts.SandboxRuntime),
+		zap.String("docker_mode", a.cfg.DockerMode),
 		zap.Bool("isolated_dind", a.dockerOpts.IsolatedDinD),
+		zap.String("cache_dir", a.cfg.CacheDir),
+		zap.Int("cache_max_gb", a.cfg.CacheMaxGB),
+		zap.Duration("cache_gc_interval", a.cfg.CacheGCInterval),
+		zap.Int("cache_disk_high_water", a.cfg.CacheDiskHighWater),
 		zap.Int("concurrency", a.cfg.Concurrency),
 		zap.String("work_dir", a.cfg.WorkDir),
 		zap.String("log_dir", a.cfg.LogDir),
@@ -173,6 +188,12 @@ func (a *Agent) Run(ctx context.Context) error {
 			a.autoUpdateLoop(loopCtx, cancelLoop)
 		}()
 	}
+
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		a.cacheGCLoop(loopCtx)
+	}()
 
 	pollTicker := time.NewTicker(a.cfg.PollInterval)
 	defer pollTicker.Stop()
@@ -542,6 +563,85 @@ func (a *Agent) handleDrainCachePrune(ctx context.Context) {
 		zap.Int("volumes_removed", totalVols),
 		zap.Int("images_removed", totalImgs),
 	)
+}
+
+func (a *Agent) cacheGCLoop(ctx context.Context) {
+	if reaper, ok := a.executor.(OrphanReaper); ok {
+		startupTimer := time.NewTimer(15 * time.Second)
+		select {
+		case <-ctx.Done():
+			startupTimer.Stop()
+			return
+		case <-startupTimer.C:
+			reapCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if reaped := reaper.ReapOrphans(reapCtx); reaped > 0 {
+				a.log.Info("reaped orphaned runner/DinD containers on startup", zap.Int("removed", reaped))
+			}
+			cancel()
+		}
+	}
+
+	if !a.cfg.CacheEnabled || a.cfg.CacheGCInterval <= 0 {
+		return
+	}
+	if _, ok := a.executor.(CacheBudgetEnforcer); !ok {
+		return
+	}
+
+	ticker := time.NewTicker(a.cfg.CacheGCInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.runCacheGCStep(ctx)
+		}
+	}
+}
+
+func (a *Agent) runCacheGCStep(ctx context.Context) {
+	enforcer, ok := a.executor.(CacheBudgetEnforcer)
+	if !ok {
+		return
+	}
+	gcCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	rep, err := enforcer.EnforceCacheBudget(gcCtx, a.cfg.CacheMaxGB, a.cfg.CacheDiskHighWater)
+	if err != nil {
+		a.log.Warn("scheduled cache LRU GC failed", zap.Error(err))
+		return
+	}
+	if rep.FreedMB <= 0 && rep.VolumesRemoved <= 0 && rep.ImagesRemoved <= 0 {
+		return
+	}
+	now := time.Now().UTC()
+	a.pruneMu.Lock()
+	a.lastPruneAt = &now
+	a.lastPruneFreedMB = rep.FreedMB
+	a.pruneMu.Unlock()
+
+	a.log.Info("scheduled cache LRU GC completed",
+		zap.String("scope", rep.Scope),
+		zap.Int64("freed_mb", rep.FreedMB),
+		zap.Int("volumes_removed", rep.VolumesRemoved),
+		zap.Int("images_removed", rep.ImagesRemoved),
+	)
+
+	res := domain.AgentCachePruneResult{
+		CommandID:      uuid.New(),
+		Scope:          "auto_lru",
+		FreedMB:        rep.FreedMB,
+		VolumesRemoved: rep.VolumesRemoved,
+		ImagesRemoved:  rep.ImagesRemoved,
+		CompletedAt:    now,
+	}
+	repCtx, repCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if rErr := a.client.ReportCachePruned(repCtx, res); rErr != nil {
+		a.log.Warn("failed to report scheduled cache GC result", zap.Error(rErr))
+	}
+	repCancel()
 }
 
 func (a *Agent) autoUpdateLoop(ctx context.Context, cancelLoop context.CancelFunc) {

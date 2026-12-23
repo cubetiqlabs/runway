@@ -130,6 +130,8 @@ type OrchestratorConfig struct {
 	StaleHeartbeatTTL       time.Duration `mapstructure:"stale_heartbeat_ttl"`
 	CacheEnabled            bool          `mapstructure:"cache_enabled"`
 	CacheMaxGB              int           `mapstructure:"cache_max_gb"`
+	CacheDir                string        `mapstructure:"cache_dir"`
+	CacheDiskHighWater      int           `mapstructure:"cache_disk_high_water"`
 	PrewarmImages           bool          `mapstructure:"prewarm_images"`
 }
 
@@ -253,6 +255,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("orchestrator.stale_heartbeat_ttl", "5m")
 	v.SetDefault("orchestrator.cache_enabled", true)
 	v.SetDefault("orchestrator.cache_max_gb", 20)
+	v.SetDefault("orchestrator.cache_dir", "")
+	v.SetDefault("orchestrator.cache_disk_high_water", 80)
 	v.SetDefault("orchestrator.prewarm_images", true)
 
 	v.SetDefault("logging.level", "info")
@@ -292,7 +296,7 @@ func bindEnvKeys(v *viper.Viper) {
 		"orchestrator.worker_count", "orchestrator.queue_size",
 		"orchestrator.reconcile_interval", "orchestrator.provision_timeout",
 		"orchestrator.stale_heartbeat_ttl",
-		"orchestrator.cache_enabled", "orchestrator.cache_max_gb", "orchestrator.prewarm_images",
+		"orchestrator.cache_enabled", "orchestrator.cache_max_gb", "orchestrator.cache_dir", "orchestrator.cache_disk_high_water", "orchestrator.prewarm_images",
 		"logging.level", "logging.format",
 	}
 	for _, k := range keys {

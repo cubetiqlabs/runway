@@ -458,7 +458,17 @@ func (s *AgentService) Heartbeat(ctx context.Context, agent *domain.Agent, in Ag
 		update.Labels = in.Labels
 	}
 	if in.Metrics != nil {
-		if rawMetrics, mErr := json.Marshal(in.Metrics); mErr == nil {
+		metricsCopy := *in.Metrics
+		if metricsCopy.LastCachePruneAt == nil && len(agent.Metrics) > 2 {
+			var prev domain.AgentMetricsSnapshot
+			if uErr := json.Unmarshal(agent.Metrics, &prev); uErr == nil && prev.LastCachePruneAt != nil {
+				metricsCopy.LastCachePruneAt = prev.LastCachePruneAt
+				if metricsCopy.LastCachePruneFreedMB == 0 {
+					metricsCopy.LastCachePruneFreedMB = prev.LastCachePruneFreedMB
+				}
+			}
+		}
+		if rawMetrics, mErr := json.Marshal(&metricsCopy); mErr == nil {
 			update.Metrics = rawMetrics
 		}
 	}
