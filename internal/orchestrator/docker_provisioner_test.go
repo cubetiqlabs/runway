@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -1902,10 +1903,32 @@ func TestDockerProvisionerHostDockerModeGVisorFallbackAndHostWorkPath(t *testing
 		CacheDir:          cacheDir,
 		RunnerDNS:         []string{"1.1.1.1"},
 	})
+	// Build a realistic GitHub JIT config with UTF-8 BOM on .runner plus immutable credential entries.
+	rawRunner := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"agentId":42,"agentName":"runner-host-mode","workFolder":"_work"}`)...)
+	const origCreds = "Y3JlZHMtYnl0ZXMtMQ=="
+	const origRSA = "cnNhLWJ5dGVzLTI="
+	jitMap := map[string]string{
+		".runner":                 base64.StdEncoding.EncodeToString(rawRunner),
+		".credentials":            origCreds,
+		".credentials_rsaparams":  origRSA,
+	}
+	jitOuter, err := json.Marshal(jitMap)
+	if err != nil {
+		t.Fatalf("marshal jitMap: %v", err)
+	}
+	encodedJIT := base64.StdEncoding.EncodeToString(jitOuter)
+
+	if got := rewriteJITConfigWorkFolder("jit", "/tmp/w"); got != "jit" {
+		t.Fatalf("expected invalid JIT config returned unchanged, got %q", got)
+	}
+	if strings.Contains(defaultRunnerCmd, `ln -sfn "${RUNWAY_HOST_WORK_DIR}" /home/runner/_work`) {
+		t.Fatal("defaultRunnerCmd must not symlink /home/runner/_work (breaks actions/checkout includeIf.gitdir auth)")
+	}
+
 	res, err := prov.Provision(context.Background(), ProvisionRequest{
 		RunnerID:         uuid.New(),
 		RunnerName:       "runner-host-mode",
-		EncodedJITConfig: "jit",
+		EncodedJITConfig: encodedJIT,
 		RepoFullName:     "cubetiqlabs/myrepo",
 		Pool: domain.RunnerPool{
 			Slug:             "ultra-8",
@@ -1961,6 +1984,35 @@ func TestDockerProvisionerHostDockerModeGVisorFallbackAndHostWorkPath(t *testing
 	}
 	if !containsString(envList, "RUNWAY_HOST_WORK_DIR="+workHostDir) {
 		t.Fatalf("expected RUNWAY_HOST_WORK_DIR=%s, got %v", workHostDir, envList)
+	}
+	var gotJIT string
+	for _, e := range envList {
+		if strings.HasPrefix(e, "ENCODED_JIT_CONFIG=") {
+			gotJIT = strings.TrimPrefix(e, "ENCODED_JIT_CONFIG=")
+			break
+		}
+	}
+	decodedOuter, err := base64.StdEncoding.DecodeString(gotJIT)
+	if err != nil {
+		t.Fatalf("decode rewritten ENCODED_JIT_CONFIG: %v", err)
+	}
+	var decodedFiles map[string]string
+	if err := json.Unmarshal(decodedOuter, &decodedFiles); err != nil {
+		t.Fatalf("unmarshal rewritten JIT map: %v", err)
+	}
+	if decodedFiles[".credentials"] != origCreds || decodedFiles[".credentials_rsaparams"] != origRSA {
+		t.Fatalf("expected credential entries untouched, got %+v", decodedFiles)
+	}
+	decodedRunner, err := base64.StdEncoding.DecodeString(decodedFiles[".runner"])
+	if err != nil {
+		t.Fatalf("decode rewritten .runner: %v", err)
+	}
+	var decodedRunnerCfg map[string]any
+	if err := json.Unmarshal(decodedRunner, &decodedRunnerCfg); err != nil {
+		t.Fatalf("unmarshal rewritten .runner: %v", err)
+	}
+	if decodedRunnerCfg["workFolder"] != workHostDir {
+		t.Fatalf("expected .runner workFolder=%q, got %v", workHostDir, decodedRunnerCfg["workFolder"])
 	}
 	var hasAlt bool
 	for _, e := range envList {
