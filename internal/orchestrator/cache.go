@@ -34,6 +34,7 @@ type CacheManager struct {
 	}
 	knownVolumes  map[string]bool
 	healedVolumes map[string]bool
+	activeLeases  map[string]int
 	lastUsed      map[string]time.Time
 
 	hits   atomic.Int64
@@ -59,6 +60,7 @@ func NewCacheManager() *CacheManager {
 		}),
 		knownVolumes:  make(map[string]bool),
 		healedVolumes: make(map[string]bool),
+		activeLeases:  make(map[string]int),
 		lastUsed:      make(map[string]time.Time),
 	}
 }
@@ -306,13 +308,82 @@ func (c *CacheManager) ReleaseRepoCacheSlot(volName string) {
 	delete(c.repoVolIndex, volName)
 }
 
-// IsVolumeLeased returns true when a DinD or repo cache volume is currently leased by an active job.
+// AcquireActiveLease increments the in-memory ref-count lease for a work dir or shared cache key.
+func (c *CacheManager) AcquireActiveLease(key string) {
+	if key == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.activeLeases == nil {
+		c.activeLeases = make(map[string]int)
+	}
+	c.activeLeases[key]++
+	c.mu.Unlock()
+}
+
+// ReleaseActiveLease decrements the in-memory ref-count lease for a work dir or shared cache key.
+func (c *CacheManager) ReleaseActiveLease(key string) {
+	if key == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.activeLeases != nil {
+		if n := c.activeLeases[key] - 1; n <= 0 {
+			delete(c.activeLeases, key)
+		} else {
+			c.activeLeases[key] = n
+		}
+	}
+	c.mu.Unlock()
+}
+
+// IsActiveLeased returns true when a work dir or cache key holds an active ref-count lease.
+func (c *CacheManager) IsActiveLeased(key string) bool {
+	if key == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.activeLeases[key] > 0
+}
+
+// HasActiveToolSlots returns true when any job currently holds a toolcache slot lease.
+func (c *CacheManager) HasActiveToolSlots() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.toolSlotIndex) > 0
+}
+
+// HasActiveToolSlotsForScope returns true when any job holds a toolcache slot lease for scopeKey.
+func (c *CacheManager) HasActiveToolSlotsForScope(scopeKey string) bool {
+	if scopeKey == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.toolSlots[scopeKey]) > 0
+}
+
+// HasActiveRepoSlotsForKey returns true when any job holds a repo cache slot lease for repoKey.
+func (c *CacheManager) HasActiveRepoSlotsForKey(repoKey string) bool {
+	if repoKey == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.repoSlots[repoKey]) > 0
+}
+
+// IsVolumeLeased returns true when a DinD, repo, work, build, or gitobj cache entry is currently leased by an active job.
 func (c *CacheManager) IsVolumeLeased(volName string) bool {
 	if volName == "" {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.activeLeases[volName] > 0 {
+		return true
+	}
 	if _, ok := c.dindVolIndex[volName]; ok {
 		return true
 	}

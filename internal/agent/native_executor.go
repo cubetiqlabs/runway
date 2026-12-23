@@ -89,9 +89,9 @@ func (e *NativeExecutor) PruneCache(_ context.Context, scope string) (CachePrune
 		return CachePruneReport{Scope: scope}, fmt.Errorf("%w: invalid prune cache scope %q", domain.ErrValidation, scope)
 	}
 	report := CachePruneReport{Scope: norm}
-	pruneRoots := make([]string, 0, 2)
+	pruneRoots := make([]string, 0, 3)
 	if norm == "all" || norm == "build_cache" {
-		pruneRoots = append(pruneRoots, filepath.Join(base, "build-cache"))
+		pruneRoots = append(pruneRoots, filepath.Join(base, "build-cache"), filepath.Join(base, "shared"))
 	}
 	if norm == "all" || norm == "repo_cache" {
 		pruneRoots = append(pruneRoots, filepath.Join(base, "repo-cache"))
@@ -102,6 +102,10 @@ func (e *NativeExecutor) PruneCache(_ context.Context, scope string) (CachePrune
 
 	var freedBytes int64
 	for _, root := range pruneRoots {
+		baseName := filepath.Base(root)
+		if baseName == "shared" && e.cache != nil && e.cache.HasActiveToolSlots() {
+			continue
+		}
 		entries, err := os.ReadDir(root)
 		if err != nil {
 			continue
@@ -109,6 +113,14 @@ func (e *NativeExecutor) PruneCache(_ context.Context, scope string) (CachePrune
 		for _, ent := range entries {
 			if !ent.IsDir() {
 				continue
+			}
+			if e.cache != nil {
+				if baseName == "build-cache" && e.cache.HasActiveToolSlotsForScope(ent.Name()) {
+					continue
+				}
+				if baseName == "repo-cache" && e.cache.HasActiveRepoSlotsForKey(ent.Name()) {
+					continue
+				}
 			}
 			dirPath := filepath.Join(root, ent.Name())
 			sz := dirBytes(dirPath)
@@ -140,6 +152,7 @@ func (e *NativeExecutor) EnforceCacheBudget(_ context.Context, maxGB int, _ int)
 	var items []entry
 	var total int64
 	for _, root := range []string{filepath.Join(base, "repo-cache"), filepath.Join(base, "build-cache")} {
+		baseName := filepath.Base(root)
 		dirEntries, err := os.ReadDir(root)
 		if err != nil {
 			continue
@@ -147,6 +160,14 @@ func (e *NativeExecutor) EnforceCacheBudget(_ context.Context, maxGB int, _ int)
 		for _, ent := range dirEntries {
 			if !ent.IsDir() {
 				continue
+			}
+			if e.cache != nil {
+				if baseName == "build-cache" && e.cache.HasActiveToolSlotsForScope(ent.Name()) {
+					continue
+				}
+				if baseName == "repo-cache" && e.cache.HasActiveRepoSlotsForKey(ent.Name()) {
+					continue
+				}
 			}
 			p := filepath.Join(root, ent.Name())
 			sz := dirBytes(p)
@@ -235,10 +256,20 @@ func (e *NativeExecutor) ExecuteWithLogs(ctx context.Context, task *TaskPayload,
 				leaseKey, slotDir := e.cache.AcquireToolCacheSlot(scopeKey)
 				defer e.cache.ReleaseToolCacheSlot(leaseKey)
 				toolDir := filepath.Join(cacheRoot, "toolcache", slotDir)
+				sharedToolDir := filepath.Join(e.cacheRootBase(), "shared", "toolcache")
 				for _, sub := range []string{"gomod", "gocache", "npm", "bun", "pip", "cargo", "ccache", "sccache", "toolcache"} {
 					_ = os.MkdirAll(filepath.Join(cacheRoot, sub), 0o755)
 				}
 				_ = os.MkdirAll(toolDir, 0o755)
+				_ = os.MkdirAll(sharedToolDir, 0o755)
+				orchestrator.SeedToolCacheFromShared(sharedToolDir, toolDir)
+				defer orchestrator.PromoteToolCacheToShared(toolDir, sharedToolDir)
+
+				sharedPlaywrightDir := filepath.Join(e.cacheRootBase(), "shared", "playwright")
+				if pwErr := os.MkdirAll(sharedPlaywrightDir, 0o755); pwErr == nil {
+					orchestrator.TouchHostMarker(sharedPlaywrightDir)
+					env = append(env, "PLAYWRIGHT_BROWSERS_PATH="+sharedPlaywrightDir)
+				}
 				vcpu := task.VCPU
 				if vcpu <= 0 {
 					vcpu = runtime.NumCPU()
