@@ -1,7 +1,7 @@
 FROM ghcr.io/actions/actions-runner:latest
 
 LABEL org.opencontainers.image.source="https://github.com/cubetiqlabs/runway" \
-      org.opencontainers.image.description="Batteries-included GitHub Actions runner for Runway (Docker CLI, Compose v2, Buildx, Node.js 24, Rust/rustup, make, build-essential, gh, jq)" \
+      org.opencontainers.image.description="Batteries-included GitHub Actions runner for Runway (Docker CLI, Compose v2, Buildx, Node.js 24, Rust/rustup, kubectl, helm, make, build-essential, gh, jq)" \
       org.opencontainers.image.licenses="MIT"
 
 USER root
@@ -80,6 +80,26 @@ RUN set -eux; \
     psql --version; \
     rm -rf /var/lib/apt/lists/*
 
+RUN set -eux; \
+    arch="$(dpkg --print-architecture)"; \
+    tmp="$(mktemp -d)"; \
+    trap 'rm -rf "$tmp"' EXIT; \
+    cd "$tmp"; \
+    KUBECTL_VER="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"; \
+    curl -fsSLo kubectl "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/${arch}/kubectl"; \
+    curl -fsSLo kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/${arch}/kubectl.sha256"; \
+    echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check; \
+    install -m 0755 kubectl /usr/local/bin/kubectl; \
+    HELM_VER="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/helm/helm/releases/latest | awk -F/ '{print $NF}')"; \
+    HELM_TGZ="helm-${HELM_VER}-linux-${arch}.tar.gz"; \
+    curl -fsSLo "${HELM_TGZ}" "https://get.helm.sh/${HELM_TGZ}"; \
+    curl -fsSLo "${HELM_TGZ}.sha256sum" "https://get.helm.sh/${HELM_TGZ}.sha256sum"; \
+    sha256sum --check "${HELM_TGZ}.sha256sum"; \
+    tar -xzf "${HELM_TGZ}" "linux-${arch}/helm"; \
+    install -m 0755 "linux-${arch}/helm" /usr/local/bin/helm; \
+    kubectl version --client; \
+    helm version
+
 COPY --chmod=0755 portfwd.py /usr/local/bin/runway-portfwd
 RUN python3 -m py_compile /usr/local/bin/runway-portfwd
 
@@ -109,4 +129,4 @@ RUN set -eux; \
 
 USER runner
 WORKDIR /home/runner
-RUN env -i HOME=/home/runner PATH=/usr/local/bin:/usr/bin:/bin rustup show active-toolchain
+RUN env -i HOME=/home/runner PATH=/usr/local/bin:/usr/bin:/bin sh -c 'rustup show active-toolchain && kubectl version --client && helm version'
