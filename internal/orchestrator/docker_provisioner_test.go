@@ -2456,6 +2456,233 @@ func TestDockerProvisionerLiveWorkAndCacheProtectedDuringGCAndPrune(t *testing.T
 	}
 }
 
+func TestDockerProvisionerSlottedGoCacheAndMirror(t *testing.T) {
+	cacheDir := t.TempDir()
+	var capturedCreates []map[string]any
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{"NCPU": 4, "MemTotal": int64(8) * 1024 * 1024 * 1024})
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode create body: %v", err)
+			}
+			capturedCreates = append(capturedCreates, body)
+			w.WriteHeader(http.StatusCreated)
+			id := "cid-slot-" + string(rune('0'+len(capturedCreates)-1))
+			_, _ = w.Write([]byte(`{"Id":"` + id + `"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/containers/"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/containers/json":
+			_ = json.NewEncoder(w).Encode([]any{})
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ContainersDeleted": []string{}, "SpaceReclaimed": 0})
+		case r.Method == http.MethodGet && r.URL.Path == "/system/df":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{}, "Images": []any{}, "BuildCache": []any{}, "Containers": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/volumes":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/images/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ImagesDeleted": []any{}, "SpaceReclaimed": 0})
+		case r.Method == http.MethodPost && r.URL.Path == "/volumes/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"VolumesDeleted": []string{}, "SpaceReclaimed": 0})
+		case r.Method == http.MethodPost && r.URL.Path == "/build/prune":
+			_ = json.NewEncoder(w).Encode(map[string]any{"SpaceReclaimed": 0})
+		default:
+			t.Fatalf("unexpected docker request: %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer ts.Close()
+
+	prov := NewDockerProvisionerWithOptions(ts.URL, DockerOptions{
+		MountDockerSocket: true,
+		CacheEnabled:      true,
+		CacheDir:          cacheDir,
+		SandboxRuntime:    "none",
+	})
+
+	pool := domain.RunnerPool{
+		Slug:           "runway-ubuntu-4vcpu",
+		ContainerImage: "ghcr.io/cubetiqlabs/runway-runner:latest",
+		VCPU:           2,
+		MemoryMB:       2048,
+		CacheEnabled:   true,
+		CacheScope:     "repo",
+	}
+
+	// Provision two concurrent jobs for the same repo.
+	res0, err := prov.Provision(context.Background(), ProvisionRequest{
+		RunnerID:         uuid.New(),
+		RunnerName:       "runway-slot-0",
+		EncodedJITConfig: "jit-0",
+		RepoFullName:     "org/same-repo",
+		Pool:             pool,
+	})
+	if err != nil {
+		t.Fatalf("provision slot 0: %v", err)
+	}
+	res1, err := prov.Provision(context.Background(), ProvisionRequest{
+		RunnerID:         uuid.New(),
+		RunnerName:       "runway-slot-1",
+		EncodedJITConfig: "jit-1",
+		RepoFullName:     "org/same-repo",
+		Pool:             pool,
+	})
+	if err != nil {
+		t.Fatalf("provision slot 1: %v", err)
+	}
+
+	env0 := toStringSlice(capturedCreates[0]["Env"])
+	env1 := toStringSlice(capturedCreates[1]["Env"])
+	binds0 := toStringSlice(capturedCreates[0]["HostConfig"].(map[string]any)["Binds"])
+	for _, want := range []string{
+		"GOMODCACHE=/runway-cache/gomod/slot-0",
+		"GOCACHE=/runway-cache/gocache/slot-0",
+		"NPM_CONFIG_CACHE=/runway-cache/npm/slot-0",
+		"PIP_CACHE_DIR=/runway-cache/pip/slot-0",
+		"ZSTD_NBTHREADS=2",
+		"GOPROXY=file:///runway-gomod-mirror|https://proxy.golang.org,direct",
+	} {
+		if !containsString(env0, want) {
+			t.Fatalf("expected slot 0 env %q, got %v", want, env0)
+		}
+	}
+	for _, want := range []string{
+		"GOMODCACHE=/runway-cache/gomod/slot-1",
+		"GOCACHE=/runway-cache/gocache/slot-1",
+		"NPM_CONFIG_CACHE=/runway-cache/npm/slot-1",
+		"PIP_CACHE_DIR=/runway-cache/pip/slot-1",
+		"ZSTD_NBTHREADS=2",
+	} {
+		if !containsString(env1, want) {
+			t.Fatalf("expected slot 1 env %q, got %v", want, env1)
+		}
+	}
+	if !containsString(binds0, filepath.Join(cacheDir, "shared", "gomod-mirror")+":/runway-gomod-mirror:ro") {
+		t.Fatalf("expected /runway-gomod-mirror:ro bind for slot 0, got %v", binds0)
+	}
+	// Verify defaultRunnerCmd syntax with GOPROXY and ZSTD_NBTHREADS persistence.
+	cmd0 := toStringSlice(capturedCreates[0]["Cmd"])
+	if len(cmd0) != 1 || !strings.Contains(cmd0[0], "GOPROXY") || !strings.Contains(cmd0[0], "ZSTD_NBTHREADS") {
+		t.Fatalf("expected GOPROXY and ZSTD_NBTHREADS in defaultRunnerCmd")
+	}
+	if out, err := exec.Command("sh", "-n", "-c", cmd0[0]).CombinedOutput(); err != nil {
+		t.Fatalf("defaultRunnerCmd failed POSIX sh -n syntax check: %v (%s)", err, string(out))
+	}
+
+	// Fork PR must not receive /runway-gomod-mirror or GOPROXY.
+	resFork, err := prov.Provision(context.Background(), ProvisionRequest{
+		RunnerID:         uuid.New(),
+		RunnerName:       "runway-slot-fork",
+		EncodedJITConfig: "jit-fork",
+		RepoFullName:     "org/same-repo",
+		IsForkPR:         true,
+		Pool:             pool,
+	})
+	if err != nil {
+		t.Fatalf("provision fork: %v", err)
+	}
+	envFork := toStringSlice(capturedCreates[2]["Env"])
+	bindsFork := toStringSlice(capturedCreates[2]["HostConfig"].(map[string]any)["Binds"])
+	for _, e := range envFork {
+		if strings.HasPrefix(e, "GOPROXY=") {
+			t.Fatalf("fork PR must not receive GOPROXY mirror env %q", e)
+		}
+	}
+	for _, b := range bindsFork {
+		if strings.Contains(b, "gomod-mirror") {
+			t.Fatalf("fork PR must not mount gomod-mirror %q", b)
+		}
+	}
+
+	// Simulate slot 0 downloading a module zip/mod/info, a 0444 unpacked file, and a stale gocache file.
+	scope := prov.cache.ScopeKey(pool.Slug, "org/same-repo", "repo")
+	slotModDir := filepath.Join(cacheDir, "build", scope, "gomod", "slot-0")
+	dlDir := filepath.Join(slotModDir, "cache", "download", "github.com", "example", "mod", "@v")
+	if err := os.MkdirAll(dlDir, 0o755); err != nil {
+		t.Fatalf("mkdir dlDir: %v", err)
+	}
+	zipSrc := filepath.Join(dlDir, "v1.0.0.zip")
+	if err := os.WriteFile(zipSrc, []byte("zip-bytes"), 0o644); err != nil {
+		t.Fatalf("write zip: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dlDir, "v1.0.0.mod"), []byte("module github.com/example/mod"), 0o644); err != nil {
+		t.Fatalf("write mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dlDir, "v1.0.0.info"), []byte(`{"Version":"v1.0.0"}`), 0o644); err != nil {
+		t.Fatalf("write info: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dlDir, "list"), []byte("v1.0.0\n"), 0o644); err != nil {
+		t.Fatalf("write list: %v", err)
+	}
+	roSrc := filepath.Join(slotModDir, "github.com", "example", "mod@v1.0.0", "file.go")
+	if err := os.MkdirAll(filepath.Dir(roSrc), 0o755); err != nil {
+		t.Fatalf("mkdir roSrc: %v", err)
+	}
+	if err := os.WriteFile(roSrc, []byte("package mod"), 0o444); err != nil {
+		t.Fatalf("write roSrc: %v", err)
+	}
+	staleGoCache := filepath.Join(cacheDir, "build", scope, "gocache", "slot-0", "ab", "stale")
+	if err := os.MkdirAll(filepath.Dir(staleGoCache), 0o755); err != nil {
+		t.Fatalf("mkdir staleGoCache: %v", err)
+	}
+	if err := os.WriteFile(staleGoCache, []byte("old"), 0o644); err != nil {
+		t.Fatalf("write staleGoCache: %v", err)
+	}
+	oldTS := time.Now().Add(-72 * time.Hour)
+	_ = os.Chtimes(staleGoCache, oldTS, oldTS)
+
+	// Terminate all jobs.
+	if err := prov.Terminate(context.Background(), res0.ProviderRef); err != nil {
+		t.Fatalf("terminate slot 0: %v", err)
+	}
+	if err := prov.Terminate(context.Background(), res1.ProviderRef); err != nil {
+		t.Fatalf("terminate slot 1: %v", err)
+	}
+	if err := prov.Terminate(context.Background(), resFork.ProviderRef); err != nil {
+		t.Fatalf("terminate fork: %v", err)
+	}
+
+	// Verify zero-copy promotion, @v/list skipped, writable 0444 file, and stale gocache trimmed.
+	mirrorZip := filepath.Join(cacheDir, "shared", "gomod-mirror", "github.com", "example", "mod", "@v", "v1.0.0.zip")
+	srcInfo, err := os.Stat(zipSrc)
+	if err != nil {
+		t.Fatalf("stat zipSrc: %v", err)
+	}
+	dstInfo, err := os.Stat(mirrorZip)
+	if err != nil {
+		t.Fatalf("stat mirrorZip: %v", err)
+	}
+	if !os.SameFile(srcInfo, dstInfo) {
+		t.Fatalf("expected zero-copy hardlink in shared/gomod-mirror")
+	}
+	if _, err := os.Stat(filepath.Join(cacheDir, "shared", "gomod-mirror", "github.com", "example", "mod", "@v", "list")); !os.IsNotExist(err) {
+		t.Fatalf("expected @v/list skipped in shared/gomod-mirror")
+	}
+	roInfo, err := os.Stat(roSrc)
+	if err != nil {
+		t.Fatalf("stat roSrc: %v", err)
+	}
+	if roInfo.Mode().Perm()&0o600 != 0o600 {
+		t.Fatalf("expected roSrc made user-writable, got %o", roInfo.Mode().Perm())
+	}
+	if _, err := os.Stat(staleGoCache); !os.IsNotExist(err) {
+		t.Fatalf("expected stale gocache file trimmed on Terminate, err=%v", err)
+	}
+
+	// Verify PruneCache("build_cache") removes shared/gomod-mirror/* once jobs terminate.
+	if _, err := prov.PruneCache(context.Background(), "build_cache"); err != nil {
+		t.Fatalf("PruneCache(build_cache): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cacheDir, "shared", "gomod-mirror", "github.com")); !os.IsNotExist(err) {
+		t.Fatalf("expected shared/gomod-mirror/github.com pruned by build_cache, err=%v", err)
+	}
+}
+
 func toStringSlice(v any) []string {
 	raw, ok := v.([]any)
 	if !ok {

@@ -3,10 +3,18 @@ package orchestrator
 import (
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
+)
+
+const (
+	defaultMaxGoBuildCacheBytes int64 = 1536 << 20 // 1.5 GiB per slot; trims down to 1 GiB
+	defaultMaxGoBuildCacheAge         = 48 * time.Hour
 )
 
 var sharedAssetSwapMu sync.Mutex
@@ -360,4 +368,214 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	return nil
+}
+
+// PromoteGoModMirrorFromSlot zero-copy hardlinks immutable GOPROXY files
+// (.info, .mod, .zip, .ziphash) from slotGoModDir/cache/download into sharedMirrorDir.
+// Mutable list files (@v/list) and temporary/lock files are intentionally skipped.
+func PromoteGoModMirrorFromSlot(slotGoModDir, sharedMirrorDir string) int {
+	slotGoModDir = strings.TrimSpace(slotGoModDir)
+	sharedMirrorDir = strings.TrimSpace(sharedMirrorDir)
+	if slotGoModDir == "" || sharedMirrorDir == "" {
+		return 0
+	}
+	srcRoot := filepath.Join(slotGoModDir, "cache", "download")
+	if info, err := os.Stat(srcRoot); err != nil || !info.IsDir() {
+		return 0
+	}
+	isRoot := os.Geteuid() == 0
+	promoted := 0
+	touchedHosts := make(map[string]struct{})
+
+	_ = filepath.WalkDir(srcRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".runway-") {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if name == "list" && filepath.Base(filepath.Dir(path)) == "@v" {
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		switch ext {
+		case ".info", ".mod", ".zip", ".ziphash":
+		default:
+			return nil
+		}
+
+		rel, relErr := filepath.Rel(srcRoot, path)
+		if relErr != nil || rel == "." {
+			return nil
+		}
+		dstPath := filepath.Join(sharedMirrorDir, rel)
+		if _, statErr := os.Stat(dstPath); statErr == nil {
+			return nil
+		}
+		dstParent := filepath.Dir(dstPath)
+		if mkErr := os.MkdirAll(dstParent, 0o755); mkErr != nil {
+			return nil
+		}
+		if isRoot {
+			_ = os.Chown(dstParent, 1001, 1001)
+		}
+		_ = os.Chmod(dstParent, 0o755)
+
+		tmpFile, tmpErr := os.CreateTemp(dstParent, ".runway-tmp-*")
+		if tmpErr != nil {
+			return nil
+		}
+		tmpName := tmpFile.Name()
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+
+		if lErr := os.Link(path, tmpName); lErr != nil {
+			info, infoErr := d.Info()
+			mode := os.FileMode(0o644)
+			if infoErr == nil {
+				mode = info.Mode().Perm()
+			}
+			if cErr := copyFileWithMode(path, tmpName, mode); cErr != nil {
+				_ = os.Remove(tmpName)
+				return nil
+			}
+			if isRoot {
+				_ = os.Chown(tmpName, 1001, 1001)
+			}
+		}
+
+		sharedAssetSwapMu.Lock()
+		if _, statErr := os.Stat(dstPath); statErr == nil {
+			sharedAssetSwapMu.Unlock()
+			_ = os.Remove(tmpName)
+			return nil
+		}
+		renameErr := os.Rename(tmpName, dstPath)
+		sharedAssetSwapMu.Unlock()
+		if renameErr != nil {
+			_ = os.Remove(tmpName)
+			return nil
+		}
+		promoted++
+		if idx := strings.IndexByte(filepath.ToSlash(rel), '/'); idx > 0 {
+			touchedHosts[rel[:idx]] = struct{}{}
+		}
+		return nil
+	})
+
+	for top := range touchedHosts {
+		TouchHostMarker(filepath.Join(sharedMirrorDir, top))
+	}
+	return promoted
+}
+
+// MakeGoModCacheWritable adds user write/exec bits to Go module cache directories and files
+// so actions/setup-go cache restore and pruning never fail on Go's default 0444 read-only mode.
+func MakeGoModCacheWritable(slotGoModDir string) {
+	slotGoModDir = strings.TrimSpace(slotGoModDir)
+	if slotGoModDir == "" {
+		return
+	}
+	_ = filepath.WalkDir(slotGoModDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return nil
+		}
+		mode := info.Mode().Perm()
+		if d.IsDir() {
+			if mode&0o700 != 0o700 {
+				_ = os.Chmod(path, mode|0o700)
+			}
+			return nil
+		}
+		if info.Mode().IsRegular() && mode&0o600 != 0o600 {
+			_ = os.Chmod(path, mode|0o600)
+		}
+		return nil
+	})
+}
+
+// TrimGoBuildCache evicts stale and oldest files from a slot's GOCACHE directory so
+// persistent Go build caches stay bounded and fast to archive/prune.
+func TrimGoBuildCache(slotGoCacheDir string, maxBytes int64, maxAge time.Duration) (removed int, freedBytes int64) {
+	slotGoCacheDir = strings.TrimSpace(slotGoCacheDir)
+	if slotGoCacheDir == "" {
+		return 0, 0
+	}
+	type cacheFile struct {
+		path    string
+		size    int64
+		modTime time.Time
+	}
+	cutoff := time.Time{}
+	if maxAge > 0 {
+		cutoff = time.Now().Add(-maxAge)
+	}
+	var remaining []cacheFile
+	var totalBytes int64
+
+	_ = filepath.WalkDir(slotGoCacheDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if name == "trim.txt" || name == "README" || strings.HasPrefix(name, ".runway-") {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		if !cutoff.IsZero() && info.ModTime().Before(cutoff) {
+			if os.Remove(path) == nil {
+				removed++
+				freedBytes += info.Size()
+				return nil
+			}
+		}
+		remaining = append(remaining, cacheFile{
+			path:    path,
+			size:    info.Size(),
+			modTime: info.ModTime(),
+		})
+		totalBytes += info.Size()
+		return nil
+	})
+
+	if maxBytes > 0 && totalBytes > maxBytes {
+		targetBytes := maxBytes * 2 / 3
+		sort.Slice(remaining, func(i, j int) bool {
+			return remaining[i].modTime.Before(remaining[j].modTime)
+		})
+		for _, f := range remaining {
+			if totalBytes <= targetBytes {
+				break
+			}
+			if os.Remove(f.path) == nil {
+				removed++
+				freedBytes += f.size
+				totalBytes -= f.size
+			}
+		}
+	}
+	return removed, freedBytes
 }
