@@ -257,24 +257,39 @@ func (e *NativeExecutor) ExecuteWithLogs(ctx context.Context, task *TaskPayload,
 				defer e.cache.ReleaseToolCacheSlot(leaseKey)
 				toolDir := filepath.Join(cacheRoot, "toolcache", slotDir)
 				sharedToolDir := filepath.Join(e.cacheRootBase(), "shared", "toolcache")
+				sharedGoModMirrorDir := filepath.Join(e.cacheRootBase(), "shared", "gomod-mirror")
 				for _, sub := range []string{"gomod", "gocache", "npm", "bun", "pip", "cargo", "ccache", "sccache", "toolcache"} {
 					_ = os.MkdirAll(filepath.Join(cacheRoot, sub), 0o755)
+				}
+				slotGoModDir := filepath.Join(cacheRoot, "gomod", slotDir)
+				slotGoCacheDir := filepath.Join(cacheRoot, "gocache", slotDir)
+				for _, slotSub := range []string{slotGoModDir, slotGoCacheDir, filepath.Join(cacheRoot, "npm", slotDir), filepath.Join(cacheRoot, "pip", slotDir)} {
+					_ = os.MkdirAll(slotSub, 0o755)
 				}
 				_ = os.MkdirAll(toolDir, 0o755)
 				_ = os.MkdirAll(sharedToolDir, 0o755)
 				orchestrator.SeedToolCacheFromShared(sharedToolDir, toolDir)
 				defer orchestrator.PromoteToolCacheToShared(toolDir, sharedToolDir)
+				defer func() {
+					orchestrator.PromoteGoModMirrorFromSlot(slotGoModDir, sharedGoModMirrorDir)
+					orchestrator.MakeGoModCacheWritable(slotGoModDir)
+					orchestrator.TrimGoBuildCache(slotGoCacheDir, 1536<<20, 48*time.Hour)
+				}()
 
 				sharedPlaywrightDir := filepath.Join(e.cacheRootBase(), "shared", "playwright")
 				if pwErr := os.MkdirAll(sharedPlaywrightDir, 0o755); pwErr == nil {
 					orchestrator.TouchHostMarker(sharedPlaywrightDir)
 					env = append(env, "PLAYWRIGHT_BROWSERS_PATH="+sharedPlaywrightDir)
 				}
+				if gmErr := os.MkdirAll(sharedGoModMirrorDir, 0o755); gmErr == nil {
+					mirrorURL := "file:///" + strings.TrimPrefix(filepath.ToSlash(sharedGoModMirrorDir), "/")
+					env = append(env, "GOPROXY="+mirrorURL+"|https://proxy.golang.org,direct")
+				}
 				vcpu := task.VCPU
 				if vcpu <= 0 {
 					vcpu = runtime.NumCPU()
 				}
-				env = append(env, orchestrator.CacheEnvVarsWithToolCache(cacheRoot, toolDir, task.BuildProfile, vcpu)...)
+				env = append(env, orchestrator.CacheEnvVarsForSlot(cacheRoot, slotDir, task.BuildProfile, vcpu)...)
 			}
 		}
 		if task.RepoCacheEnabled && strings.TrimSpace(task.RepoFullName) != "" {

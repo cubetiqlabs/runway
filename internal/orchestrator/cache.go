@@ -538,7 +538,45 @@ func CacheEnvVarsWithToolCache(cacheRoot, toolCacheDir, buildProfile string, vcp
 		"SCCACHE_DIR=" + root + "/sccache",
 		"RUNNER_TOOL_CACHE=" + toolDir,
 		"AGENT_TOOLSDIRECTORY=" + toolDir,
+		fmt.Sprintf("ZSTD_NBTHREADS=%d", vcpu),
 	}
+	return appendBuildProfileEnv(envs, buildProfile, vcpu)
+}
+
+// CacheEnvVarsForSlot returns build-tool cache variables where mutation-sensitive caches
+// (gomod, gocache, npm, pip, toolcache) are isolated into exclusive per-job slot directories,
+// while lock/atomic-safe caches (bun, cargo, ccache, sccache) remain shared across the scope.
+func CacheEnvVarsForSlot(cacheRoot, slotDir, buildProfile string, vcpu int) []string {
+	root := strings.TrimRight(strings.TrimSpace(cacheRoot), "/")
+	if root == "" {
+		return nil
+	}
+	slot := strings.Trim(strings.TrimSpace(slotDir), "/")
+	if slot == "" {
+		return CacheEnvVarsWithToolCache(root, root+"/toolcache", buildProfile, vcpu)
+	}
+	if vcpu <= 0 {
+		vcpu = 2
+	}
+	toolDir := root + "/toolcache/" + slot
+	envs := []string{
+		"RUNWAY_CACHE_DIR=" + root,
+		"GOMODCACHE=" + root + "/gomod/" + slot,
+		"GOCACHE=" + root + "/gocache/" + slot,
+		"NPM_CONFIG_CACHE=" + root + "/npm/" + slot,
+		"BUN_INSTALL_CACHE_DIR=" + root + "/bun",
+		"PIP_CACHE_DIR=" + root + "/pip/" + slot,
+		"CARGO_HOME=" + root + "/cargo",
+		"CCACHE_DIR=" + root + "/ccache",
+		"SCCACHE_DIR=" + root + "/sccache",
+		"RUNNER_TOOL_CACHE=" + toolDir,
+		"AGENT_TOOLSDIRECTORY=" + toolDir,
+		fmt.Sprintf("ZSTD_NBTHREADS=%d", vcpu),
+	}
+	return appendBuildProfileEnv(envs, buildProfile, vcpu)
+}
+
+func appendBuildProfileEnv(envs []string, buildProfile string, vcpu int) []string {
 	profile := strings.ToLower(strings.TrimSpace(buildProfile))
 	if profile == "fast" || profile == "ultra" {
 		envs = append(envs,

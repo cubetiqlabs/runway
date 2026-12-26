@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestToolCachePromoteAndSeedHardlinksAndSymlinks(t *testing.T) {
@@ -201,5 +202,128 @@ func TestRustupToolchainsPromoteAndSeed(t *testing.T) {
 	}
 	if !os.SameFile(srcInfo, dstInfo) {
 		t.Fatalf("expected zero-copy hardlink for seeded rustup toolchain")
+	}
+}
+
+func TestPromoteGoModMirrorFromSlotAndSkipsMutableFiles(t *testing.T) {
+	root := t.TempDir()
+	slotMod := filepath.Join(root, "gomod", "slot-0")
+	mirror := filepath.Join(root, "shared", "gomod-mirror")
+	vDir := filepath.Join(slotMod, "cache", "download", "golang.org", "x", "sync", "@v")
+	if err := os.MkdirAll(vDir, 0o755); err != nil {
+		t.Fatalf("mkdir vDir: %v", err)
+	}
+	for name, body := range map[string]string{
+		"v0.25.0.info":    `{"Version":"v0.25.0"}`,
+		"v0.25.0.mod":     "module golang.org/x/sync",
+		"v0.25.0.zip":     "zipdata",
+		"v0.25.0.ziphash": "h1:abc=",
+		"list":            "v0.25.0\n",
+		"v0.25.0.lock":    "",
+		"v0.25.0.tmp":     "partial",
+	} {
+		if err := os.WriteFile(filepath.Join(vDir, name), []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	if got := PromoteGoModMirrorFromSlot(slotMod, mirror); got != 4 {
+		t.Fatalf("expected 4 immutable GOPROXY files promoted, got %d", got)
+	}
+	for _, keep := range []string{"v0.25.0.info", "v0.25.0.mod", "v0.25.0.zip", "v0.25.0.ziphash"} {
+		srcInfo, err := os.Stat(filepath.Join(vDir, keep))
+		if err != nil {
+			t.Fatalf("stat src %s: %v", keep, err)
+		}
+		dstInfo, err := os.Stat(filepath.Join(mirror, "golang.org", "x", "sync", "@v", keep))
+		if err != nil {
+			t.Fatalf("stat mirror %s: %v", keep, err)
+		}
+		if !os.SameFile(srcInfo, dstInfo) {
+			t.Fatalf("expected zero-copy hardlink for %s", keep)
+		}
+	}
+	for _, skip := range []string{"list", "v0.25.0.lock", "v0.25.0.tmp"} {
+		if _, err := os.Stat(filepath.Join(mirror, "golang.org", "x", "sync", "@v", skip)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s skipped in mirror, err=%v", skip, err)
+		}
+	}
+	// Repeat call is a no-op.
+	if got := PromoteGoModMirrorFromSlot(slotMod, mirror); got != 0 {
+		t.Fatalf("expected 0 promoted on repeat call, got %d", got)
+	}
+}
+
+func TestMakeGoModCacheWritable(t *testing.T) {
+	root := t.TempDir()
+	roDir := filepath.Join(root, "mod@v1.0.0")
+	roFile := filepath.Join(roDir, "go.mod")
+	if err := os.MkdirAll(roDir, 0o755); err != nil {
+		t.Fatalf("mkdir roDir: %v", err)
+	}
+	if err := os.WriteFile(roFile, []byte("module example.com/mod"), 0o444); err != nil {
+		t.Fatalf("write roFile: %v", err)
+	}
+	if err := os.Chmod(roDir, 0o555); err != nil {
+		t.Fatalf("chmod roDir: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(roDir, 0o755)
+		_ = os.Chmod(roFile, 0o644)
+	})
+
+	MakeGoModCacheWritable(root)
+
+	dInfo, err := os.Stat(roDir)
+	if err != nil {
+		t.Fatalf("stat roDir: %v", err)
+	}
+	if dInfo.Mode().Perm()&0o700 != 0o700 {
+		t.Fatalf("expected dir u+rwx, got %o", dInfo.Mode().Perm())
+	}
+	fInfo, err := os.Stat(roFile)
+	if err != nil {
+		t.Fatalf("stat roFile: %v", err)
+	}
+	if fInfo.Mode().Perm()&0o600 != 0o600 {
+		t.Fatalf("expected file u+rw, got %o", fInfo.Mode().Perm())
+	}
+}
+
+func TestTrimGoBuildCache(t *testing.T) {
+	root := t.TempDir()
+	mkFile := func(rel string, size int, age time.Duration) string {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, make([]byte, size), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+		ts := time.Now().Add(-age)
+		_ = os.Chtimes(p, ts, ts)
+		return p
+	}
+
+	trimTxt := mkFile("trim.txt", 32, 100*time.Hour)
+	oldFile := mkFile("00/old", 1024, 72*time.Hour)
+	midFile := mkFile("01/mid", 1024, 10*time.Hour)
+	newFile := mkFile("02/new", 1024, 1*time.Hour)
+
+	removed, freed := TrimGoBuildCache(root, 1600, 48*time.Hour)
+	if removed != 2 || freed != 2048 {
+		t.Fatalf("expected 2 files / 2048 bytes trimmed (old + mid), got removed=%d freed=%d", removed, freed)
+	}
+	if _, err := os.Stat(trimTxt); err != nil {
+		t.Fatalf("expected trim.txt preserved: %v", err)
+	}
+	if _, err := os.Stat(oldFile); !os.IsNotExist(err) {
+		t.Fatalf("expected oldFile removed")
+	}
+	if _, err := os.Stat(midFile); !os.IsNotExist(err) {
+		t.Fatalf("expected midFile removed to hit 2/3 cap")
+	}
+	if _, err := os.Stat(newFile); err != nil {
+		t.Fatalf("expected newest file preserved: %v", err)
 	}
 }

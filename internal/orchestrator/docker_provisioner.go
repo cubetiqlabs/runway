@@ -74,7 +74,7 @@ WORK_ROOT="${RUNWAY_HOST_WORK_DIR:-/home/runner/_work}";
 if ! mkdir -p "${WORK_ROOT}/_temp" "${WORK_ROOT}/_tool" 2>/dev/null; then ls -ld /home/runner "${WORK_ROOT}" "${WORK_ROOT}/_temp" 2>&1 || true; fi;
 if [ -n "${RUNWAY_GIT_OBJECTS_DIR:-}" ] && command -v git >/dev/null 2>&1; then mkdir -p "$RUNWAY_GIT_OBJECTS_DIR/objects/pack" "$RUNWAY_GIT_OBJECTS_DIR/objects/info" 2>/dev/null || true; case ":${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}:" in *":$RUNWAY_GIT_OBJECTS_DIR/objects:"*) ;; *) if [ -n "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}" ]; then GIT_ALTERNATE_OBJECT_DIRECTORIES="$RUNWAY_GIT_OBJECTS_DIR/objects:$GIT_ALTERNATE_OBJECT_DIRECTORIES"; else GIT_ALTERNATE_OBJECT_DIRECTORIES="$RUNWAY_GIT_OBJECTS_DIR/objects"; fi ;; esac; export GIT_ALTERNATE_OBJECT_DIRECTORIES; fi;
 if [ -n "${RUNWAY_REPO_CACHE_DIR:-}" ] && command -v git >/dev/null 2>&1; then mkdir -p "$RUNWAY_REPO_CACHE_DIR" 2>/dev/null || true; git config --global --add safe.directory "$RUNWAY_REPO_CACHE_DIR" 2>/dev/null || true; git config --global fetch.parallel 0 2>/dev/null || true; git config --global fetch.writeCommitGraph true 2>/dev/null || true; git config --global core.commitGraph true 2>/dev/null || true; git config --global core.untrackedCache true 2>/dev/null || true; git config --global core.fsmonitor false 2>/dev/null || true; git config --global gc.auto 0 2>/dev/null || true; git config --global feature.manyFiles true 2>/dev/null || true; git config --global protocol.version 2 2>/dev/null || true; if [ -d "$RUNWAY_REPO_CACHE_DIR/.git" ]; then find "$RUNWAY_REPO_CACHE_DIR/.git" -maxdepth 2 -name '*.lock' -delete 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all http.https://github.com/.extraheader 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all credential.helper 2>/dev/null || true; git -C "$RUNWAY_REPO_CACHE_DIR" config --unset-all core.hooksPath 2>/dev/null || true; if [ -d "$RUNWAY_REPO_CACHE_DIR/.git/hooks" ]; then find "$RUNWAY_REPO_CACHE_DIR/.git/hooks" -type f ! -name '*.sample' -delete 2>/dev/null || true; fi; if ! git -C "$RUNWAY_REPO_CACHE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then rm -rf "$RUNWAY_REPO_CACHE_DIR"/* "$RUNWAY_REPO_CACHE_DIR"/.[!.]* "$RUNWAY_REPO_CACHE_DIR"/..?* 2>/dev/null || true; elif [ -n "${RUNWAY_GIT_OBJECTS_DIR:-}" ] && [ -d "$RUNWAY_REPO_CACHE_DIR/.git/objects/info" ]; then ALT_FILE="$RUNWAY_REPO_CACHE_DIR/.git/objects/info/alternates"; ALT_DIR="$RUNWAY_GIT_OBJECTS_DIR/objects"; if ! grep -Fxq "$ALT_DIR" "$ALT_FILE" 2>/dev/null; then printf '%s\n' "$ALT_DIR" >> "$ALT_FILE" 2>/dev/null || true; fi; fi; fi; elif [ -n "${RUNWAY_GIT_OBJECTS_DIR:-}" ] && command -v git >/dev/null 2>&1; then git config --global fetch.parallel 0 2>/dev/null || true; git config --global fetch.writeCommitGraph true 2>/dev/null || true; git config --global core.commitGraph true 2>/dev/null || true; git config --global core.untrackedCache true 2>/dev/null || true; git config --global core.fsmonitor false 2>/dev/null || true; git config --global gc.auto 0 2>/dev/null || true; git config --global feature.manyFiles true 2>/dev/null || true; git config --global protocol.version 2 2>/dev/null || true; fi;
-if [ -d /home/runner ]; then touch /home/runner/.env 2>/dev/null || true; for k in DOCKER_HOST RUNWAY_HOST_WORK_DIR RUNWAY_CACHE_DIR RUNWAY_REPO_CACHE_DIR RUNWAY_GIT_OBJECTS_DIR GIT_ALTERNATE_OBJECT_DIRECTORIES RUNNER_TOOL_CACHE AGENT_TOOLSDIRECTORY RUNWAY_SHARED_RUSTUP_DIR PLAYWRIGHT_BROWSERS_PATH GOMODCACHE GOCACHE NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR PIP_CACHE_DIR CARGO_HOME RUSTUP_HOME CCACHE_DIR SCCACHE_DIR DOCKER_BUILDKIT COMPOSE_DOCKER_CLI_BUILD BUILDX_NO_DEFAULT_ATTESTATIONS MAKEFLAGS GOMAXPROCS CARGO_BUILD_JOBS; do eval "val=\${$k:-}"; if [ -n "$val" ]; then if [ -f /home/runner/.env ] && grep -q "^${k}=" /home/runner/.env 2>/dev/null; then grep -v "^${k}=" /home/runner/.env > /home/runner/.env.tmp 2>/dev/null && mv /home/runner/.env.tmp /home/runner/.env 2>/dev/null || true; fi; printf '%s=%s\n' "$k" "$val" >> /home/runner/.env 2>/dev/null || true; fi; done; fi;
+if [ -d /home/runner ]; then touch /home/runner/.env 2>/dev/null || true; for k in DOCKER_HOST RUNWAY_HOST_WORK_DIR RUNWAY_CACHE_DIR RUNWAY_REPO_CACHE_DIR RUNWAY_GIT_OBJECTS_DIR GIT_ALTERNATE_OBJECT_DIRECTORIES RUNNER_TOOL_CACHE AGENT_TOOLSDIRECTORY RUNWAY_SHARED_RUSTUP_DIR PLAYWRIGHT_BROWSERS_PATH GOMODCACHE GOCACHE GOPROXY ZSTD_NBTHREADS NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR PIP_CACHE_DIR CARGO_HOME RUSTUP_HOME CCACHE_DIR SCCACHE_DIR DOCKER_BUILDKIT COMPOSE_DOCKER_CLI_BUILD BUILDX_NO_DEFAULT_ATTESTATIONS MAKEFLAGS GOMAXPROCS CARGO_BUILD_JOBS; do eval "val=\${$k:-}"; if [ -n "$val" ]; then if [ -f /home/runner/.env ] && grep -q "^${k}=" /home/runner/.env 2>/dev/null; then grep -v "^${k}=" /home/runner/.env > /home/runner/.env.tmp 2>/dev/null && mv /home/runner/.env.tmp /home/runner/.env 2>/dev/null || true; fi; printf '%s=%s\n' "$k" "$val" >> /home/runner/.env 2>/dev/null || true; fi; done; fi;
 if [ "${RUNWAY_DIND_PORT_PROXY:-}" = "1" ] && [ -x /usr/local/bin/runway-portfwd ]; then /usr/local/bin/runway-portfwd >/tmp/runway-portfwd.log 2>&1 & fi;
 if [ -x /home/runner/run.sh ]; then exec /home/runner/run.sh --jitconfig "$JIT"; elif [ -x ./run.sh ]; then exec ./run.sh --jitconfig "$JIT"; else exec run.sh --jitconfig "$JIT"; fi`
 
@@ -485,6 +485,10 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 						_ = prepareHostDirForRunner(sharedToolDir, nil)
 						SeedToolCacheFromShared(sharedToolDir, slotToolDir)
 
+						for _, slotSub := range []string{"gomod", "gocache", "npm", "pip"} {
+							_ = prepareHostDirForRunner(filepath.Join(buildHostDir, slotSub, slotDir), nil)
+						}
+
 						slotRustupDir := filepath.Join(buildHostDir, "rustup", slotDir)
 						sharedRustupToolchainsDir := filepath.Join(hostCacheRoot, "shared", "rustup", "toolchains")
 						_ = prepareHostDirForRunner(slotRustupDir, []string{"toolchains", "tmp", "downloads", "update-hashes"})
@@ -492,12 +496,17 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 						SeedRustupToolchainsFromShared(sharedRustupToolchainsDir, filepath.Join(slotRustupDir, "toolchains"))
 
 						sharedPlaywrightDir := filepath.Join(hostCacheRoot, "shared", "playwright")
+						sharedGoModMirrorDir := filepath.Join(hostCacheRoot, "shared", "gomod-mirror")
 						binds = append(binds, buildHostDir+":/runway-cache")
-						env = append(env, CacheEnvVarsWithToolCache("/runway-cache", "/runway-cache/toolcache/"+slotDir, buildProfile, vcpu)...)
+						env = append(env, CacheEnvVarsForSlot("/runway-cache", slotDir, buildProfile, vcpu)...)
 						env = append(env, "RUNWAY_SHARED_RUSTUP_DIR=/runway-cache/rustup/"+slotDir)
 						if pwErr := prepareHostDirForRunner(sharedPlaywrightDir, nil); pwErr == nil {
 							binds = append(binds, sharedPlaywrightDir+":/runway-playwright")
 							env = append(env, "PLAYWRIGHT_BROWSERS_PATH=/runway-playwright")
+						}
+						if gmErr := prepareHostDirForRunner(sharedGoModMirrorDir, nil); gmErr == nil {
+							binds = append(binds, sharedGoModMirrorDir+":/runway-gomod-mirror:ro")
+							env = append(env, "GOPROXY=file:///runway-gomod-mirror|https://proxy.golang.org,direct")
 						}
 					}
 				}
@@ -521,7 +530,7 @@ func (d *DockerProvisioner) Provision(ctx context.Context, req ProvisionRequest)
 						leaseKey, slotDir := d.cache.AcquireToolCacheSlot(cacheScopeKey)
 						pod.toolSlotLease = leaseKey
 						binds = append(binds, cacheVolume+":/runway-cache")
-						env = append(env, CacheEnvVarsWithToolCache("/runway-cache", "/runway-cache/toolcache/"+slotDir, buildProfile, vcpu)...)
+						env = append(env, CacheEnvVarsForSlot("/runway-cache", slotDir, buildProfile, vcpu)...)
 					}
 				}
 			}
@@ -1869,6 +1878,11 @@ func (d *DockerProvisioner) Terminate(ctx context.Context, providerRef string) e
 					filepath.Join(buildHostDir, "rustup", slotDir, "toolchains"),
 					filepath.Join(hostCacheRoot, "shared", "rustup", "toolchains"),
 				)
+				slotGoModDir := filepath.Join(buildHostDir, "gomod", slotDir)
+				slotGoCacheDir := filepath.Join(buildHostDir, "gocache", slotDir)
+				PromoteGoModMirrorFromSlot(slotGoModDir, filepath.Join(hostCacheRoot, "shared", "gomod-mirror"))
+				MakeGoModCacheWritable(slotGoModDir)
+				TrimGoBuildCache(slotGoCacheDir, defaultMaxGoBuildCacheBytes, defaultMaxGoBuildCacheAge)
 			}
 		}
 	}
@@ -2697,6 +2711,23 @@ func (d *DockerProvisioner) listHostCacheItems(ctx context.Context, root string)
 			}
 			p := filepath.Join(root, "shared", "playwright", pwEnt.Name())
 			name := "shared-playwright-" + pwEnt.Name()
+			items = append(items, cacheItemEntry{
+				kind:      "shared_asset",
+				name:      name,
+				hostPath:  p,
+				sizeBytes: measureMountpointBytes(ctx, p),
+				lastUsed:  HostEntryLastUsed(p),
+				leased:    d.isCacheItemLeased("shared_asset", name),
+			})
+		}
+	}
+	if gmEntries, err := os.ReadDir(filepath.Join(root, "shared", "gomod-mirror")); err == nil {
+		for _, gmEnt := range gmEntries {
+			if !gmEnt.IsDir() || strings.HasPrefix(gmEnt.Name(), ".") {
+				continue
+			}
+			p := filepath.Join(root, "shared", "gomod-mirror", gmEnt.Name())
+			name := "shared-gomod-" + gmEnt.Name()
 			items = append(items, cacheItemEntry{
 				kind:      "shared_asset",
 				name:      name,
