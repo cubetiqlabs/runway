@@ -13,6 +13,7 @@ type PageParams struct {
 	Offset  int
 	SortBy  string
 	SortDir string
+	Cursor  string
 }
 
 type RunnerFilter struct {

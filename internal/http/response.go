@@ -80,6 +80,7 @@ func parsePage(c fiber.Ctx) domain.PageParams {
 		Offset:  offset,
 		SortBy:  strings.TrimSpace(c.Query("sort_by")),
 		SortDir: sortDir,
+		Cursor:  strings.TrimSpace(c.Query("cursor")),
 	}
 }
 

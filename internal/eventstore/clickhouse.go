@@ -263,9 +263,37 @@ func (b *ClickHouseBackend) Query(ctx context.Context, filter domain.EventFilter
 
 	limit, offset := clampLimitOffset(filter.PageParams, 50, 200)
 	params["param_limit"] = strconv.Itoa(limit)
-	params["param_offset"] = strconv.Itoa(offset)
 
-	dataSQL := fmt.Sprintf(`SELECT
+	var (
+		dataSQL string
+		reverse bool
+	)
+	if cur, ok := DecodeEventCursor(filter.PageParams.Cursor); ok && isOccurredAtSort(domainSortParams{sortBy: filter.PageParams.SortBy, sortDir: filter.PageParams.SortDir}) {
+		op, orderDir, rev := resolveKeysetDirection(cur.Dir, filter.PageParams.SortDir)
+		reverse = rev
+		params["param_cur_ts"] = cur.OccurredAt.UTC().Format("2006-01-02 15:04:05.000")
+		params["param_cur_id"] = cur.ID.String()
+		kCond := fmt.Sprintf("(occurred_at, id) %s (parseDateTime64BestEffort({cur_ts:String}, 3, 'UTC'), toUUID({cur_id:String}))", op)
+		kWhere := where
+		if kWhere == "" {
+			kWhere = " WHERE " + kCond
+		} else {
+			kWhere += " AND " + kCond
+		}
+		dataSQL = fmt.Sprintf(`SELECT
+		toString(id) AS id,
+		formatDateTime(occurred_at, '%%Y-%%m-%%dT%%H:%%i:%%S.%%fZ', 'UTC') AS occurred_at,
+		category, event_type, severity, source, actor_type, actor_id, actor_label,
+		resource_type, resource_id, correlation_id, repo_full_name, duration_ms,
+		status, message, payload, ip_address, schema_version
+		FROM %s.events%s
+		ORDER BY occurred_at %s, id %s
+		LIMIT {limit:UInt32}
+		FORMAT JSON`, b.database, kWhere, orderDir, orderDir,
+		)
+	} else {
+		params["param_offset"] = strconv.Itoa(offset)
+		dataSQL = fmt.Sprintf(`SELECT
 		toString(id) AS id,
 		formatDateTime(occurred_at, '%%Y-%%m-%%dT%%H:%%i:%%S.%%fZ', 'UTC') AS occurred_at,
 		category, event_type, severity, source, actor_type, actor_id, actor_label,
@@ -275,7 +303,8 @@ func (b *ClickHouseBackend) Query(ctx context.Context, filter domain.EventFilter
 		ORDER BY %s
 		LIMIT {limit:UInt32} OFFSET {offset:UInt32}
 		FORMAT JSON`, b.database, where, postgresOrderBy(filter.PageParams),
-	)
+		)
+	}
 
 	dataRaw, err := b.execQuery(ctx, dataSQL, params, false)
 	if err != nil {
@@ -317,6 +346,9 @@ func (b *ClickHouseBackend) Query(ctx context.Context, filter domain.EventFilter
 			IPAddress:     r.IPAddress,
 			SchemaVersion: r.SchemaVersion,
 		})
+	}
+	if reverse {
+		reverseEvents(items)
 	}
 	return items, total, nil
 }

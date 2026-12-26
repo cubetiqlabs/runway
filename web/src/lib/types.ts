@@ -258,6 +258,8 @@ export interface PageResponse<T> {
   page: number
   total_pages: number
   has_more: boolean
+  next_cursor?: string
+  prev_cursor?: string
 }
 
 export type AgentStatus = "online" | "draining" | "drained" | "offline"

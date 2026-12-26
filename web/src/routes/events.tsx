@@ -62,6 +62,7 @@ function EventsPage() {
   const livePolling = useAppSelector((s) => s.livePolling)
 
   const [page, setPage] = useState(1)
+  const [cursor, setCursor] = useState<string | undefined>(undefined)
   const [pageSize, setPageSize] = useState(25)
   const [search, setSearch] = useState("")
   const [category, setCategory] = useState("all")
@@ -82,6 +83,7 @@ function EventsPage() {
     () => ({
       limit: pageSize,
       page,
+      cursor: sortBy === "occurred_at" ? cursor : undefined,
       category,
       severity,
       window: windowRange,
@@ -89,7 +91,7 @@ function EventsPage() {
       sort_by: sortBy,
       sort_dir: sortDir,
     }),
-    [pageSize, page, category, severity, windowRange, search, sortBy, sortDir]
+    [pageSize, page, cursor, category, severity, windowRange, search, sortBy, sortDir]
   )
 
   const eventsQuery = useQuery({
@@ -129,6 +131,8 @@ function EventsPage() {
           : `Pruned ${res.deleted.toLocaleString()} historical events`
       )
       setPruneOpen(false)
+      setPage(1)
+      setCursor(undefined)
       void queryClient.invalidateQueries({ queryKey: ["events"] })
     },
     onError: (err) => {
@@ -262,6 +266,7 @@ function EventsPage() {
             value={windowRange}
             onValueChange={(v) => {
               setPage(1)
+              setCursor(undefined)
               setWindowRange(v || "24h")
             }}
           >
@@ -408,6 +413,7 @@ function EventsPage() {
                           type="button"
                           onClick={() => {
                             setPage(1)
+                            setCursor(undefined)
                             setCategory((prev) => (prev === item.raw ? "all" : item.raw))
                           }}
                           className={`inline-flex items-center gap-1.5 border px-2 py-0.5 text-[10px] font-mono transition-colors ${
@@ -465,6 +471,7 @@ function EventsPage() {
         searchValue={search}
         onSearchChange={(val) => {
           setPage(1)
+          setCursor(undefined)
           setSearch(val)
         }}
         searchPlaceholder="Search event type, message, actor, repo..."
@@ -476,6 +483,7 @@ function EventsPage() {
             value: category,
             onChange: (v) => {
               setPage(1)
+              setCursor(undefined)
               setCategory(v)
             },
             options: [
@@ -497,6 +505,7 @@ function EventsPage() {
             value: severity,
             onChange: (v) => {
               setPage(1)
+              setCursor(undefined)
               setSeverity(v)
             },
             options: [
@@ -509,6 +518,7 @@ function EventsPage() {
         ]}
         onResetFilters={() => {
           setPage(1)
+          setCursor(undefined)
           setSearch("")
           setCategory("all")
           setSeverity("all")
@@ -518,6 +528,7 @@ function EventsPage() {
         sortDir={sortDir}
         onSortChange={(col, dir) => {
           setPage(1)
+          setCursor(undefined)
           setSortBy(col)
           setSortDir(dir)
         }}
@@ -525,9 +536,25 @@ function EventsPage() {
           page,
           pageSize,
           total: eventsQuery.data?.total ?? 0,
-          onPageChange: setPage,
+          onPageChange: (nextPage) => {
+            if (sortBy === "occurred_at") {
+              if (nextPage === 1) {
+                setCursor(undefined)
+              } else if (nextPage === page + 1 && eventsQuery.data?.next_cursor) {
+                setCursor(eventsQuery.data.next_cursor)
+              } else if (nextPage === page - 1 && eventsQuery.data?.prev_cursor) {
+                setCursor(eventsQuery.data.prev_cursor)
+              } else {
+                setCursor(undefined)
+              }
+            } else {
+              setCursor(undefined)
+            }
+            setPage(nextPage)
+          },
           onPageSizeChange: (n) => {
             setPage(1)
+            setCursor(undefined)
             setPageSize(n)
           },
         }}

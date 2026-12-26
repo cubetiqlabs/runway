@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/cubetiqlabs/runway/internal/domain"
+	"github.com/cubetiqlabs/runway/internal/eventstore"
 	"github.com/cubetiqlabs/runway/internal/moderation"
 	"github.com/cubetiqlabs/runway/internal/service"
 	"github.com/gofiber/fiber/v3"
@@ -207,7 +208,48 @@ func (h *ModerationHandler) ListEvents(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	return sendPage(c, items, total, page)
+	if items == nil {
+		items = []domain.Event{}
+	}
+	limit := page.Limit
+	if limit <= 0 {
+		limit = 25
+	}
+	offset := page.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	currentPage := (offset / limit) + 1
+	totalPages := 1
+	if total > 0 {
+		totalPages = (total + limit - 1) / limit
+	}
+	hasMore := offset+len(items) < total
+	resp := fiber.Map{
+		"items":       items,
+		"total":       total,
+		"limit":       limit,
+		"offset":      offset,
+		"page":        currentPage,
+		"total_pages": totalPages,
+		"has_more":    hasMore,
+	}
+	sortKey := strings.ToLower(strings.TrimSpace(page.SortBy))
+	if (sortKey == "" || sortKey == "occurred_at") && len(items) > 0 {
+		if hasMore {
+			last := items[len(items)-1]
+			if cur := eventstore.EncodeEventCursor("next", last.OccurredAt, last.ID); cur != "" {
+				resp["next_cursor"] = cur
+			}
+		}
+		if currentPage > 1 {
+			first := items[0]
+			if cur := eventstore.EncodeEventCursor("prev", first.OccurredAt, first.ID); cur != "" {
+				resp["prev_cursor"] = cur
+			}
+		}
+	}
+	return c.JSON(resp)
 }
 
 func (h *ModerationHandler) EventSummary(c fiber.Ctx) error {

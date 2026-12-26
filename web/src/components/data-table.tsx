@@ -544,9 +544,9 @@ export function DataTable<T extends object>({
       {pagination && (
         <div className="flex flex-wrap items-center justify-between gap-3 border border-border bg-card px-3 py-2 text-xs">
           <div className="text-muted-foreground">
-            Showing <span className="font-medium text-foreground">{startIdx}</span>–
-            <span className="font-medium text-foreground">{endIdx}</span> of{" "}
-            <span className="font-medium text-foreground">{total}</span>
+            Showing <span className="font-medium text-foreground">{startIdx.toLocaleString()}</span>–
+            <span className="font-medium text-foreground">{endIdx.toLocaleString()}</span> of{" "}
+            <span className="font-medium text-foreground">{total.toLocaleString()}</span>
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
@@ -596,7 +596,7 @@ export function DataTable<T extends object>({
                 <HugeiconsIcon icon={ArrowLeft01Icon} strokeWidth={2} className="size-3.5" />
               </Button>
               <span className="px-2 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
-                {page} / {totalPages}
+                {page.toLocaleString()} / {totalPages.toLocaleString()}
               </span>
               <Button
                 type="button"
