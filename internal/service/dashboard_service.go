@@ -92,7 +92,7 @@ func (s *DashboardService) GetEventSummary(ctx context.Context, since time.Time)
 		mins := int(time.Since(since).Round(time.Minute).Minutes())
 		key = fmt.Sprintf("dashboard:event_summary:%dm", mins)
 	}
-	return cache.GetOrLoad(ctx, s.getCache(), key, 5*time.Second, func(c context.Context) (*domain.EventSummary, error) {
+	return cache.GetOrLoad(ctx, s.getCache(), key, 15*time.Second, func(c context.Context) (*domain.EventSummary, error) {
 		return es.GetSummary(c, since)
 	})
 }

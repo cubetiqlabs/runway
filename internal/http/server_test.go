@@ -18,6 +18,7 @@ import (
 	"github.com/cubetiqlabs/runway/internal/moderation"
 	"github.com/cubetiqlabs/runway/internal/orchestrator"
 	"github.com/cubetiqlabs/runway/internal/service"
+	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
@@ -280,5 +281,22 @@ func TestParseWindowDuration(t *testing.T) {
 	}
 	if got := parseWindowDuration("365d", time.Hour); got != 90*24*time.Hour {
 		t.Fatalf("expected 365d clamped to 90d, got %v", got)
+	}
+}
+
+func TestParsePageExtractsCursor(t *testing.T) {
+	app := fiber.New()
+	var parsed domain.PageParams
+	app.Get("/events", func(c fiber.Ctx) error {
+		parsed = parsePage(c)
+		return c.SendStatus(http.StatusOK)
+	})
+	req := httptest.NewRequest(http.MethodGet, "/events?limit=50&page=3&cursor=abc123&sort_by=occurred_at&sort_dir=asc", nil)
+	resp, err := app.Test(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("request failed: resp=%v err=%v", resp, err)
+	}
+	if parsed.Limit != 50 || parsed.Offset != 100 || parsed.Cursor != "abc123" || parsed.SortBy != "occurred_at" || parsed.SortDir != "asc" {
+		t.Fatalf("unexpected parsed page params: %+v", parsed)
 	}
 }

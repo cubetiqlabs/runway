@@ -354,3 +354,108 @@ func TestEventTimelineAndPrune(t *testing.T) {
 		t.Fatalf("expected category-only DELETE on filtered All reset, got %v", chQueries)
 	}
 }
+
+func TestEventCursorCodec(t *testing.T) {
+	id := uuid.MustParse("01950f4b-8b76-7c31-9e1a-123456789abc")
+	ts := time.Date(2026, 12, 25, 10, 20, 30, 123456789, time.UTC)
+
+	for _, dir := range []string{"next", "prev"} {
+		tok := EncodeEventCursor(dir, ts, id)
+		if tok == "" {
+			t.Fatalf("expected non-empty cursor for dir=%s", dir)
+		}
+		got, ok := DecodeEventCursor(tok)
+		if !ok {
+			t.Fatalf("DecodeEventCursor failed for %q", tok)
+		}
+		if got.Dir != dir || !got.OccurredAt.Equal(ts) || got.ID != id {
+			t.Fatalf("round-trip mismatch: got=%+v want dir=%s ts=%v id=%s", got, dir, ts, id)
+		}
+	}
+
+	if EncodeEventCursor("sideways", ts, id) != "" {
+		t.Fatal("expected empty string for invalid direction")
+	}
+	if EncodeEventCursor("next", ts, uuid.Nil) != "" {
+		t.Fatal("expected empty string for nil uuid")
+	}
+	for _, bad := range []string{"", "   ", "not-base64!!!", "bmV4dDoxMjM", "aW52YWxpZDoxMjM6MDE5NTBmNGItOGI3Ni03YzMxLTllMWEtMTIzNDU2Nzg5YWJj"} {
+		if _, ok := DecodeEventCursor(bad); ok {
+			t.Fatalf("expected DecodeEventCursor(%q) to return false", bad)
+		}
+	}
+}
+
+func TestCanUseRollupCount(t *testing.T) {
+	now := time.Now().UTC()
+	if !canUseRollupCount(domain.EventFilter{Category: "runner_log", Severity: "error", Since: &now, Until: &now}) {
+		t.Fatal("expected category/severity/time filter to be rollup-count eligible")
+	}
+	for name, f := range map[string]domain.EventFilter{
+		"event_type":     {EventType: "job.queued"},
+		"resource_type":  {ResourceType: "agent"},
+		"resource_id":    {ResourceID: "123"},
+		"correlation_id": {CorrelationID: "abc"},
+		"repo":           {Repo: "org/repo"},
+		"search":         {Search: "timeout"},
+	} {
+		if canUseRollupCount(f) {
+			t.Fatalf("expected %s filter to bypass rollup count", name)
+		}
+	}
+}
+
+func TestBuildPostgresKeysetClauseAllDirections(t *testing.T) {
+	id := uuid.MustParse("01950f4b-8b76-7c31-9e1a-123456789abc")
+	ts := time.Date(2026, 12, 25, 10, 20, 30, 0, time.UTC)
+
+	cases := []struct {
+		curDir  string
+		sortDir string
+		wantOp  string
+		wantOrd string
+		wantRev bool
+	}{
+		{"next", "desc", "<", "DESC", false},
+		{"prev", "desc", ">", "ASC", true},
+		{"next", "asc", ">", "ASC", false},
+		{"prev", "asc", "<", "DESC", true},
+	}
+	for _, tc := range cases {
+		cond, args, orderBy, rev := buildPostgresKeysetClause(EventCursor{Dir: tc.curDir, OccurredAt: ts, ID: id}, tc.sortDir, 3)
+		wantCond := "(occurred_at, id) " + tc.wantOp + " ($3, $4)"
+		wantOrder := "occurred_at " + tc.wantOrd + ", id " + tc.wantOrd
+		if cond != wantCond || orderBy != wantOrder || rev != tc.wantRev || len(args) != 2 {
+			t.Fatalf("case (%s,%s): got cond=%q order=%q rev=%v args=%v", tc.curDir, tc.sortDir, cond, orderBy, rev, args)
+		}
+	}
+}
+
+func TestAggregateRollupsDeterministicAndWatermark(t *testing.T) {
+	wm := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	events := []domain.Event{
+		{OccurredAt: wm.Add(-time.Second), Category: "runner_log", Severity: "info"}, // skipped (< wm)
+		{OccurredAt: wm.Add(15 * time.Second), Category: "webhook", Severity: "info"},
+		{OccurredAt: wm.Add(45 * time.Second), Category: "webhook", Severity: "info"},
+		{OccurredAt: wm.Add(20 * time.Second), Category: "audit", Severity: "warn"},
+		{OccurredAt: wm.Add(2 * time.Minute), Category: "audit", Severity: "info"},
+		{OccurredAt: wm.Add(20 * time.Second), Category: "audit", Severity: "error"},
+	}
+
+	got := aggregateRollups(events, wm.UnixNano())
+	if len(got) != 4 {
+		t.Fatalf("expected 4 rollup entries, got %d: %+v", len(got), got)
+	}
+	if got[0].key.category != "audit" || got[0].key.severity != "error" || got[0].count != 1 {
+		t.Fatalf("unexpected entry[0]: %+v", got[0])
+	}
+	if got[1].key.category != "audit" || got[1].key.severity != "warn" || got[1].count != 1 {
+		t.Fatalf("unexpected entry[1]: %+v", got[1])
+	}
+	if got[2].key.category != "webhook" || got[2].key.severity != "info" || got[2].count != 2 {
+		t.Fatalf("unexpected entry[2]: %+v", got[2])
+	}
+	if got[3].key.category != "audit" || got[3].key.severity != "info" || !got[3].key.bucketStart.Equal(wm.Add(2*time.Minute)) {
+		t.Fatalf("unexpected entry[3]: %+v", got[3])
+	}
+}

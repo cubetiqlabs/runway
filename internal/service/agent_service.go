@@ -330,7 +330,10 @@ func (s *AgentService) GetAgentMetrics(ctx context.Context, id uuid.UUID, window
 	if es == nil {
 		return []domain.AgentMetricPoint{}, nil
 	}
-	return es.QueryAgentMetrics(ctx, id, time.Now().UTC().Add(-window), limit)
+	key := fmt.Sprintf("agent:metrics:%s:%s:%d", id.String(), window.String(), limit)
+	return cache.GetOrLoad(ctx, s.getCache(), key, 5*time.Second, func(c context.Context) ([]domain.AgentMetricPoint, error) {
+		return es.QueryAgentMetrics(c, id, time.Now().UTC().Add(-window), limit)
+	})
 }
 
 func actorEmail(u *domain.User) string {

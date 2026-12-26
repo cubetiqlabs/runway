@@ -42,6 +42,7 @@ export interface ListQueryParams {
   limit?: number
   offset?: number
   page?: number
+  cursor?: string
   sort_by?: string
   sort_dir?: "asc" | "desc" | ""
   search?: string

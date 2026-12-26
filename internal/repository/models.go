@@ -270,12 +270,12 @@ type RunnerModel struct {
 	Provider        string             `gorm:"type:text;not null;default:'simulated'"`
 	ProviderRef     string             `gorm:"type:text;not null;default:''"`
 	Labels          pq.StringArray     `gorm:"type:text[];not null;default:'{}'"`
-	Status          string             `gorm:"type:text;index;not null;default:'provisioning'"`
+	Status          string             `gorm:"type:text;index;index:idx_runner_status_created,priority:1;not null;default:'provisioning'"`
 	Ephemeral       bool               `gorm:"not null;default:true"`
 	CurrentJobID    *int64             `gorm:"column:current_job_id;type:bigint"`
 	HostInfo        json.RawMessage    `gorm:"type:jsonb;not null;default:'{}'"`
 	LastHeartbeatAt *time.Time
-	CreatedAt       time.Time `gorm:"not null;default:now()"`
+	CreatedAt       time.Time `gorm:"index:idx_runner_created_at,sort:desc;index:idx_runner_status_created,priority:2,sort:desc;not null;default:now()"`
 	UpdatedAt       time.Time `gorm:"not null;default:now()"`
 }
 
@@ -379,16 +379,16 @@ func (m WorkflowJobModel) toDomain() domain.WorkflowJob {
 
 type WebhookDeliveryModel struct {
 	DeliveryID     string    `gorm:"type:text;primaryKey"`
-	EventName      string    `gorm:"type:text;not null"`
+	EventName      string    `gorm:"type:text;index:idx_delivery_event_received,priority:1;not null"`
 	Action         string    `gorm:"type:text;not null;default:''"`
 	InstallationID *int64    `gorm:"type:bigint"`
 	RepoFullName   string    `gorm:"type:text;not null;default:''"`
 	SignatureValid bool      `gorm:"not null"`
-	Status         string    `gorm:"type:text;not null;default:'received'"`
+	Status         string    `gorm:"type:text;index:idx_delivery_status_received,priority:1;not null;default:'received'"`
 	ErrorMessage   string    `gorm:"type:text;not null;default:''"`
 	PayloadHash    string    `gorm:"type:text;not null;default:''"`
 	ProcessingMS   int       `gorm:"column:processing_ms;not null;default:0"`
-	ReceivedAt     time.Time `gorm:"index;not null;default:now()"`
+	ReceivedAt     time.Time `gorm:"index;index:idx_delivery_status_received,priority:2,sort:desc;index:idx_delivery_event_received,priority:2,sort:desc;not null;default:now()"`
 }
 
 func (WebhookDeliveryModel) TableName() string { return "webhook_deliveries" }
@@ -413,12 +413,12 @@ type AuditLogModel struct {
 	ID           int64           `gorm:"primaryKey;autoIncrement"`
 	ActorID      *uuid.UUID      `gorm:"type:uuid"`
 	ActorLabel   string          `gorm:"type:text;not null"`
-	Action       string          `gorm:"type:text;not null"`
-	ResourceType string          `gorm:"type:text;index:idx_audit_resource,priority:1;not null"`
+	Action       string          `gorm:"type:text;index:idx_audit_action_created,priority:1;not null"`
+	ResourceType string          `gorm:"type:text;index:idx_audit_resource,priority:1;index:idx_audit_res_created,priority:1;not null"`
 	ResourceID   string          `gorm:"type:text;index:idx_audit_resource,priority:2;not null"`
 	Metadata     json.RawMessage `gorm:"type:jsonb;not null;default:'{}'"`
 	IPAddress    string          `gorm:"type:text;not null;default:''"`
-	CreatedAt    time.Time       `gorm:"index;not null;default:now()"`
+	CreatedAt    time.Time       `gorm:"index;index:idx_audit_action_created,priority:2,sort:desc;index:idx_audit_res_created,priority:2,sort:desc;not null;default:now()"`
 }
 
 func (AuditLogModel) TableName() string { return "audit_logs" }
@@ -496,7 +496,7 @@ func (m AgentModel) toDomain() domain.Agent {
 
 type AgentTaskModel struct {
 	ID                        uuid.UUID         `gorm:"type:uuid;primaryKey;default:gen_random_uuid()"`
-	AgentID                   *uuid.UUID        `gorm:"type:uuid;index"`
+	AgentID                   *uuid.UUID        `gorm:"type:uuid;index;index:idx_agent_task_agent_created,priority:1"`
 	Agent                     *AgentModel       `gorm:"foreignKey:AgentID;references:ID;constraint:OnDelete:SET NULL"`
 	RunnerID                  uuid.UUID         `gorm:"type:uuid;index;not null"`
 	PoolID                    *uuid.UUID        `gorm:"type:uuid;index"`
@@ -521,11 +521,11 @@ type AgentTaskModel struct {
 	MaxUploadMbps             int               `gorm:"column:max_upload_mbps;not null;default:0"`
 	SandboxMode               string            `gorm:"type:text;not null;default:'auto'"`
 	EncodedJITConfigEncrypted []byte            `gorm:"column:encoded_jit_config_encrypted;type:bytea"`
-	Status                    string            `gorm:"type:text;index;not null;default:'pending'"`
+	Status                    string            `gorm:"type:text;index;index:idx_agent_task_status_created,priority:1;not null;default:'pending'"`
 	ErrorMessage              string            `gorm:"type:text;not null;default:''"`
 	ClaimedAt                 *time.Time
 	CompletedAt               *time.Time
-	CreatedAt                 time.Time `gorm:"index;not null;default:now()"`
+	CreatedAt                 time.Time `gorm:"index;index:idx_agent_task_agent_created,priority:2,sort:desc;index:idx_agent_task_status_created,priority:2,sort:desc;not null;default:now()"`
 	UpdatedAt                 time.Time `gorm:"not null;default:now()"`
 }
 
